@@ -146,7 +146,23 @@ def is_fatal(exc: BaseException) -> bool:
     return any(s in text for s in ("api key", "api_key", "permission denied", "not found", "not supported"))
 
 
+def format_line(kind: str, text: str) -> str:
+    """How a line looks when printed in the command line version."""
+    if kind == "you":
+        return f"You: {text}"
+    if kind == "ai":
+        return f"Pitchside: {text}"
+    return f"[pitchside] {text}"
+
+
 class LiveBuddy:
+    """Talks to Gemini Live. Reports what happens through three callbacks:
+
+    emit(kind, text)      kind is "you", "ai", "you_partial", "ai_partial", "event" or "info"
+    on_state(state, text) state is "connecting", "live" or "reconnecting"
+    on_image(jpeg, label) after each image is sent to the AI
+    """
+
     def __init__(
         self,
         cfg: Config,
@@ -156,6 +172,9 @@ class LiveBuddy:
         is_paused: Callable[[], bool] = lambda: False,
         client=None,
         say: Callable[[str], None] = print,
+        emit: Callable[[str, str], None] | None = None,
+        on_state: Callable[[str, str], None] | None = None,
+        on_image: Callable[[bytes, str], None] | None = None,
     ):
         self.cfg = cfg
         self.buffer = buffer
@@ -163,6 +182,9 @@ class LiveBuddy:
         self.mic_queue = mic_queue
         self.is_paused = is_paused
         self.say = say
+        self.emit = emit or (lambda kind, text: None if kind.endswith("_partial") else say(format_line(kind, text)))
+        self.on_state = on_state or (lambda state, text: say(f"[pitchside] {text}"))
+        self.on_image = on_image or (lambda jpeg, label: None)
         self.events: asyncio.Queue[GameEvent] = asyncio.Queue(maxsize=50)
         self.policy = FramePolicy(cfg.stream.ambient_every_seconds, cfg.stream.nudge_every_seconds)
         self.handle: str | None = None
@@ -201,10 +223,12 @@ class LiveBuddy:
         while True:
             started = time.monotonic()
             try:
+                if failures == 0:
+                    self.on_state("connecting", f"Connecting to {self.cfg.ai.model}...")
                 async with self.client().aio.live.connect(
                     model=self.cfg.ai.model, config=build_connect_config(self.cfg, self.handle)
                 ) as session:
-                    self.say("[pitchside] connected" + (" (resumed)" if self.handle else "") + ". Talk any time; Ctrl+C to quit.")
+                    self.on_state("live", "Connected" + (" again" if self.handle else "") + ". Talk any time.")
                     await self.run_session(session)
                 raise ConnectionError("session closed")
             except asyncio.CancelledError:
@@ -218,7 +242,7 @@ class LiveBuddy:
                     raise
                 if failures >= 6:
                     raise RuntimeError(f"giving up after repeated connection errors: {exc}") from exc
-                self.say(f"[pitchside] connection dropped ({exc}). Reconnecting in {backoff:.0f}s...")
+                self.on_state("reconnecting", f"Connection dropped ({exc}). Reconnecting in {backoff:.0f}s...")
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2, 30.0)
 
@@ -249,12 +273,13 @@ class LiveBuddy:
             chunk = await self.mic_queue.get()
             await session.send_realtime_input(audio=types.Blob(data=chunk, mime_type="audio/pcm;rate=16000"))
 
-    async def _send_image(self, session, image_bgr: np.ndarray) -> None:
+    async def _send_image(self, session, image_bgr: np.ndarray, label: str = "screenshot") -> None:
         from google.genai import types
 
         jpeg = encode_jpeg(image_bgr, self.cfg.capture.send_size)
         await session.send_realtime_input(video=types.Blob(data=jpeg, mime_type="image/jpeg"))
         self.policy.record_frame(image_bgr, time.monotonic(), self.is_paused())
+        self.on_image(jpeg, label)
 
     async def _send_text(self, session, text: str) -> None:
         await session.send_realtime_input(text=text)
@@ -297,11 +322,11 @@ class LiveBuddy:
     async def _handle_event(self, session, event: GameEvent) -> None:
         kind = event.kind
         if kind is EventKind.SCORE_CHANGED:
-            self.say("[pitchside] scoreboard changed")
+            self.emit("event", "Scoreboard changed")
             await asyncio.sleep(self.policy.gap_wait(time.monotonic()))
             card = make_event_card(self.buffer, time.monotonic(), self.cfg.capture.send_size)
             if card is not None:
-                await self._send_image(session, card)
+                await self._send_image(session, card, "goal card")
             await self._send_text(session, SCORE_CUE)
         elif kind is EventKind.SCENE_CUT:
             # Camera cut: send a fresh look early, but never wait for one.
@@ -309,6 +334,7 @@ class LiveBuddy:
             if latest is not None and self.policy.gap_wait(time.monotonic()) == 0:
                 await self._send_image(session, latest.frame)
         elif kind in (EventKind.PAUSED, EventKind.RESUMED):
+            self.emit("event", "Game paused" if kind is EventKind.PAUSED else "Game back on")
             self.policy.schedule_ambient(time.monotonic(), self.is_paused())
             if self.cfg.stream.talk_on_pause:
                 latest = self.buffer.latest()
@@ -329,9 +355,9 @@ class LiveBuddy:
 
     def _flush(self, interrupted: bool = False) -> None:
         if self._you.strip():
-            self.say(f"You: {self._you.strip()}")
+            self.emit("you", self._you.strip())
         if self._ai.strip():
-            self.say(f"Pitchside: {self._ai.strip()}" + (" [cut off]" if interrupted else ""))
+            self.emit("ai", self._ai.strip() + (" [cut off]" if interrupted else ""))
         self._you = self._ai = ""
 
     def handle_message(self, msg) -> None:
@@ -349,8 +375,13 @@ class LiveBuddy:
         if sc.input_transcription is not None and sc.input_transcription.text:
             self._you += sc.input_transcription.text
             self.policy.note_activity(now)
+            self.emit("you_partial", self._you.strip())
         if sc.output_transcription is not None and sc.output_transcription.text:
+            if self._you.strip() and not self._ai:
+                self.emit("you", self._you.strip())  # you've finished; it's answering
+                self._you = ""
             self._ai += sc.output_transcription.text
+            self.emit("ai_partial", self._ai.strip())
         if sc.model_turn is not None and sc.model_turn.parts:
             for part in sc.model_turn.parts:
                 data = part.inline_data.data if part.inline_data is not None else None

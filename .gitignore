@@ -1,6 +1,9 @@
-# your own settings (may contain your API key)
+# your own settings (may contain your API key) and the app's log
 config.toml
+config.tmp
 .env
+pitchside.log
+pitchside.log.*
 
 # Python
 __pycache__/

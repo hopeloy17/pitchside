@@ -1,0 +1,923 @@
+"""The Pitchside window.
+
+Open it with the desktop shortcut, or:  python -m pitchside app
+"""
+
+from __future__ import annotations
+
+import io
+import logging
+import os
+import queue
+import sys
+import threading
+import time
+import tkinter as tk
+import webbrowser
+from pathlib import Path
+from tkinter import filedialog, messagebox
+
+import customtkinter as ctk
+from PIL import Image, ImageTk
+
+from . import __version__
+from .config import Config, ConfigError, EventsConfig, load, save, settings_path
+from .engine import Engine
+from .logs import setup as setup_logging
+
+log = logging.getLogger("pitchside")
+
+ASSETS = Path(__file__).resolve().parent / "assets"
+PREVIEW_W, PREVIEW_H = 448, 252
+GEMINI_KEY_URL = "https://aistudio.google.com/apikey"
+VOICES = ["Kore", "Puck", "Charon", "Fenrir", "Aoede", "Leda", "Orus", "Zephyr"]
+CHIME_CHOICES = {"Off": 0, "Every 30 seconds": 30, "Every minute": 60, "Every 2 minutes": 120}
+DETAIL_CHOICES = {"Normal": "default", "Low (cheaper)": "low", "Medium": "medium", "High": "high"}
+DEFAULT_DEVICE = "Windows default"
+
+STATUS_STYLE = {
+    "stopped": ("Not running", "#4b5563"),
+    "starting": ("Starting", "#b45309"),
+    "connecting": ("Connecting", "#b45309"),
+    "reconnecting": ("Reconnecting", "#b45309"),
+    "live": ("Live", "#15803d"),
+    "watching": ("Testing detection", "#1d4ed8"),
+    "error": ("Stopped with a problem", "#b91c1c"),
+}
+
+COLORS = {
+    "you": "#60a5fa",
+    "ai": "#4ade80",
+    "event": "#fbbf24",
+    "error": "#f87171",
+    "info": "#9ca3af",
+    "time": "#6b7280",
+}
+
+
+def _font(size=13, weight="normal"):
+    return ctk.CTkFont(size=size, weight=weight)
+
+
+def _set_window_icon(win) -> None:
+    try:
+        if sys.platform == "win32":
+            # customtkinter sets its own icon shortly after a window opens; set ours after it
+            win.after(300, lambda: win.iconbitmap(str(ASSETS / "icon.ico")))
+        else:
+            photo = tk.PhotoImage(file=str(ASSETS / "icon.png"))
+            win.iconphoto(True, photo)
+            win._pitchside_icon = photo  # keep a reference
+    except Exception:
+        log.exception("couldn't set the window icon")
+
+
+def _ago(seconds: float) -> str:
+    if seconds < 1.5:
+        return "just now"
+    if seconds < 60:
+        return f"{int(seconds)}s ago"
+    return f"{int(seconds // 60)} min ago"
+
+
+def is_calibrated(cfg: Config) -> bool:
+    return [round(v, 4) for v in cfg.events.score_box] != [round(v, 4) for v in EventsConfig().score_box]
+
+
+class PitchsideApp(ctk.CTk):
+    def __init__(self, config_path: Path | None = None, engine_kwargs: dict | None = None):
+        ctk.set_appearance_mode("dark")
+        ctk.set_default_color_theme("green")
+        super().__init__()
+        self.config_path = Path(config_path) if config_path else settings_path()
+        self.engine_kwargs = engine_kwargs or {}
+        self.engine: Engine | None = None
+        self.mode: str | None = None  # "live" or "watch" while running
+        self._stopping = False
+        self._last_image_at: float | None = None
+        self._image_label_text = ""
+        self._preview_image = None
+        self.cfg = self._load_config()
+
+        self.title("Pitchside")
+        self.geometry("1100x720")
+        self.minsize(980, 660)
+        _set_window_icon(self)
+        self.protocol("WM_DELETE_WINDOW", self.on_close)
+
+        self.grid_columnconfigure(0, weight=0)
+        self.grid_columnconfigure(1, weight=1)
+        self.grid_rowconfigure(2, weight=1)
+        self._build_header()
+        self._build_banner()
+        self._build_left()
+        self._build_conversation()
+        self._set_status("stopped", "Press Start, then talk to Pitchside while you play.")
+        self._refresh_hints()
+        self.after(50, self._poll)
+        self.after(1000, self._tick)
+
+    # -- config ----------------------------------------------------------------
+    def _load_config(self) -> Config:
+        try:
+            return load(self.config_path) if self.config_path.exists() else Config()
+        except ConfigError as exc:
+            messagebox.showwarning(
+                "Pitchside settings",
+                f"There's a problem in your settings file, so the defaults are being used:\n\n{exc}\n\n{self.config_path}",
+            )
+            return Config()
+
+    def save_config(self, cfg: Config) -> None:
+        save(cfg, self.config_path)
+        self.cfg = cfg
+        self._refresh_hints()
+
+    # -- layout ----------------------------------------------------------------
+    def _build_header(self) -> None:
+        head = ctk.CTkFrame(self, fg_color="transparent")
+        head.grid(row=0, column=0, columnspan=2, sticky="ew", padx=20, pady=(16, 6))
+        head.grid_columnconfigure(1, weight=1)
+        try:
+            logo = ctk.CTkImage(Image.open(ASSETS / "icon.png"), size=(40, 40))
+            ctk.CTkLabel(head, image=logo, text="").grid(row=0, column=0, rowspan=2, padx=(0, 12))
+        except Exception:
+            pass
+        ctk.CTkLabel(head, text="Pitchside", font=_font(24, "bold"), anchor="w").grid(row=0, column=1, sticky="w")
+        ctk.CTkLabel(
+            head, text="Your FIFA 19 voice buddy", font=_font(13), text_color=COLORS["info"], anchor="w"
+        ).grid(row=1, column=1, sticky="w")
+        self.status_pill = ctk.CTkLabel(head, text="", corner_radius=12, height=28, font=_font(13, "bold"), padx=14)
+        self.status_pill.grid(row=0, column=2, rowspan=2, padx=10)
+        self.settings_btn = ctk.CTkButton(
+            head, text="Settings", width=100, height=34, fg_color="#374151", hover_color="#4b5563", command=self.open_settings
+        )
+        self.settings_btn.grid(row=0, column=3, rowspan=2)
+
+    def _build_banner(self) -> None:
+        self.banner = ctk.CTkFrame(self, fg_color="#3f2d0c", corner_radius=10)
+        self.banner.grid_columnconfigure(0, weight=1)
+        self.banner_text = ctk.CTkLabel(self.banner, text="", anchor="w", justify="left", wraplength=820, font=_font(13))
+        self.banner_text.grid(row=0, column=0, sticky="ew", padx=14, pady=10)
+        self.banner_btn = ctk.CTkButton(self.banner, text="", width=150)
+        self.banner_btn.grid(row=0, column=1, padx=10, pady=8)
+
+    def _show_banner(self, text: str, button: str | None = None, command=None, color: str = "#3f2d0c") -> None:
+        self.banner.configure(fg_color=color)
+        self.banner_text.configure(text=text)
+        if button:
+            self.banner_btn.configure(text=button, command=command)
+            self.banner_btn.grid()
+        else:
+            self.banner_btn.grid_remove()
+        self.banner.grid(row=1, column=0, columnspan=2, sticky="ew", padx=20, pady=(4, 6))
+
+    def _hide_banner(self) -> None:
+        self.banner.grid_forget()
+
+    def _build_left(self) -> None:
+        left = ctk.CTkFrame(self, corner_radius=14)
+        left.grid(row=2, column=0, sticky="nsew", padx=(20, 10), pady=(6, 20))
+        left.grid_columnconfigure(0, weight=1)
+
+        buttons = ctk.CTkFrame(left, fg_color="transparent")
+        buttons.grid(row=0, column=0, sticky="ew", padx=16, pady=(16, 8))
+        buttons.grid_columnconfigure((0, 1), weight=1)
+        self.start_btn = ctk.CTkButton(buttons, text="Start", height=46, font=_font(17, "bold"), command=self.toggle_live)
+        self.start_btn.grid(row=0, column=0, sticky="ew", padx=(0, 6))
+        self.test_btn = ctk.CTkButton(
+            buttons,
+            text="Test detection (free)",
+            height=46,
+            fg_color="#374151",
+            hover_color="#4b5563",
+            command=self.toggle_watch,
+        )
+        self.test_btn.grid(row=0, column=1, sticky="ew", padx=(6, 0))
+
+        ctk.CTkLabel(left, text="What Pitchside sees", font=_font(14, "bold"), anchor="w").grid(
+            row=1, column=0, sticky="ew", padx=16, pady=(10, 0)
+        )
+        self.preview_caption = ctk.CTkLabel(left, text="", font=_font(12), text_color=COLORS["info"], anchor="w")
+        self.preview_caption.grid(row=2, column=0, sticky="ew", padx=16)
+        holder = ctk.CTkFrame(left, width=PREVIEW_W, height=PREVIEW_H, fg_color="#111827", corner_radius=10)
+        holder.grid(row=3, column=0, padx=16, pady=(4, 10))
+        holder.grid_propagate(False)
+        holder.pack_propagate(False)
+        self.preview = ctk.CTkLabel(
+            holder,
+            text="Nothing yet.\nPress Start, or Test detection to check\nthat Pitchside can see FIFA.",
+            fg_color="transparent",
+            text_color=COLORS["info"],
+        )
+        self.preview.pack(expand=True, fill="both", padx=4, pady=4)
+
+        meters = ctk.CTkFrame(left, fg_color="transparent")
+        meters.grid(row=4, column=0, sticky="ew", padx=16, pady=(4, 0))
+        meters.grid_columnconfigure(1, weight=1)
+        ctk.CTkLabel(meters, text="Your mic", width=90, anchor="w").grid(row=0, column=0, sticky="w")
+        self.mic_bar = ctk.CTkProgressBar(meters, height=12)
+        self.mic_bar.set(0)
+        self.mic_bar.grid(row=0, column=1, sticky="ew", pady=6)
+        ctk.CTkLabel(meters, text="Pitchside", width=90, anchor="w").grid(row=1, column=0, sticky="w")
+        self.talk_label = ctk.CTkLabel(meters, text="quiet", text_color=COLORS["info"], anchor="w")
+        self.talk_label.grid(row=1, column=1, sticky="w")
+
+        self.info_label = ctk.CTkLabel(
+            left, text="", font=_font(12), text_color=COLORS["info"], anchor="w", justify="left", wraplength=PREVIEW_W
+        )
+        self.info_label.grid(row=5, column=0, sticky="ew", padx=16, pady=(6, 0))
+
+        bottom = ctk.CTkFrame(left, fg_color="transparent")
+        bottom.grid(row=6, column=0, sticky="ew", padx=16, pady=(10, 16))
+        bottom.grid_columnconfigure(0, weight=1)
+        self.calib_btn = ctk.CTkButton(
+            bottom, text="Calibrate scoreboard", fg_color="#374151", hover_color="#4b5563", command=self.open_calibrate
+        )
+        self.calib_btn.grid(row=0, column=0, sticky="ew")
+        left.grid_rowconfigure(7, weight=1)
+
+    def _build_conversation(self) -> None:
+        right = ctk.CTkFrame(self, corner_radius=14)
+        right.grid(row=2, column=1, sticky="nsew", padx=(10, 20), pady=(6, 20))
+        right.grid_columnconfigure(0, weight=1)
+        right.grid_rowconfigure(1, weight=1)
+        top = ctk.CTkFrame(right, fg_color="transparent")
+        top.grid(row=0, column=0, sticky="ew", padx=16, pady=(14, 4))
+        top.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(top, text="Conversation", font=_font(14, "bold"), anchor="w").grid(row=0, column=0, sticky="w")
+        ctk.CTkButton(
+            top, text="Clear", width=64, height=26, fg_color="#374151", hover_color="#4b5563", command=self.clear_conversation
+        ).grid(row=0, column=1)
+        self.convo = ctk.CTkTextbox(right, wrap="word", font=_font(14), activate_scrollbars=True)
+        self.convo.grid(row=1, column=0, sticky="nsew", padx=12, pady=(4, 6))
+        for name, color in COLORS.items():
+            self.convo.tag_config(name, foreground=color)
+        self.convo.configure(state="disabled")
+        self.live_label = ctk.CTkLabel(
+            right, text="", font=_font(13), text_color=COLORS["info"], anchor="w", justify="left", wraplength=560
+        )
+        self.live_label.grid(row=2, column=0, sticky="ew", padx=18, pady=(0, 12))
+        right.bind("<Configure>", lambda e: self.live_label.configure(wraplength=max(200, e.width - 40)))
+        self._add_line("info", "Talk any time once you press Start. What you both say shows up here.")
+
+    # -- conversation ----------------------------------------------------------
+    def _add_line(self, kind: str, text: str) -> None:
+        tb = self.convo
+        tb.configure(state="normal")
+        stamp = time.strftime("%H:%M")
+        tb.insert("end", f"{stamp}  ", "time")
+        if kind == "you":
+            tb.insert("end", "You  ", "you")
+            tb.insert("end", text + "\n\n")
+        elif kind == "ai":
+            tb.insert("end", "Pitchside  ", "ai")
+            tb.insert("end", text + "\n\n")
+        else:
+            tb.insert("end", text + "\n\n", kind if kind in COLORS else "info")
+        tb.configure(state="disabled")
+        tb.see("end")
+
+    def clear_conversation(self) -> None:
+        self.convo.configure(state="normal")
+        self.convo.delete("1.0", "end")
+        self.convo.configure(state="disabled")
+
+    # -- status ----------------------------------------------------------------
+    def _set_status(self, state: str, text: str = "") -> None:
+        label, color = STATUS_STYLE.get(state, (state, "#4b5563"))
+        self.status_pill.configure(text=f"  {label}  ", fg_color=color)
+        self._status_text = text
+
+    def _refresh_hints(self) -> None:
+        if self.engine is not None and self.engine.running:
+            return
+        if not self.cfg.api_key():
+            self._show_banner(
+                "Add your Gemini API key to start. It's free to get one from Google AI Studio.",
+                "Add API key",
+                lambda: self.open_settings(focus_key=True),
+            )
+        else:
+            self._hide_banner()
+        if is_calibrated(self.cfg):
+            self.calib_btn.configure(text="Calibrate scoreboard", border_width=0)
+        else:
+            self.calib_btn.configure(
+                text="Calibrate scoreboard (not done yet: goals won't be noticed)",
+                border_width=2,
+                border_color=COLORS["event"],
+            )
+
+    def _set_running_ui(self, mode: str | None) -> None:
+        self.mode = mode
+        if mode == "live":
+            self.start_btn.configure(text="Stop", fg_color="#b91c1c", hover_color="#991b1b", state="normal")
+            self.test_btn.configure(state="disabled")
+        elif mode == "watch":
+            self.test_btn.configure(text="Stop test", fg_color="#b91c1c", hover_color="#991b1b", state="normal")
+            self.start_btn.configure(state="disabled")
+        else:
+            green = ctk.ThemeManager.theme["CTkButton"]["fg_color"]
+            green_hover = ctk.ThemeManager.theme["CTkButton"]["hover_color"]
+            self.start_btn.configure(text="Start", fg_color=green, hover_color=green_hover, state="normal")
+            self.test_btn.configure(text="Test detection (free)", fg_color="#374151", hover_color="#4b5563", state="normal")
+        busy = mode is not None
+        self.calib_btn.configure(state="disabled" if busy else "normal")
+
+    # -- start / stop ----------------------------------------------------------
+    def toggle_live(self) -> None:
+        if self.mode == "live":
+            self._stop_engine()
+            return
+        self.cfg = self._load_config()
+        if not self.cfg.api_key():
+            self.open_settings(focus_key=True)
+            return
+        self._start_engine(watch_only=False)
+
+    def toggle_watch(self) -> None:
+        if self.mode == "watch":
+            self._stop_engine()
+            return
+        self.cfg = self._load_config()
+        self._start_engine(watch_only=True)
+
+    def _start_engine(self, watch_only: bool) -> None:
+        self._hide_banner()
+        self._stopping = False
+        self.engine = Engine(self.cfg, watch_only=watch_only, **self.engine_kwargs)
+        self.engine.start()
+        self._set_running_ui("watch" if watch_only else "live")
+        self.info_label.configure(text="")
+        if watch_only:
+            self._add_line("info", "Testing detection. Score a goal or pause FIFA and watch for messages here. Nothing is sent to the AI.")
+
+    def _stop_engine(self) -> None:
+        if self.engine is None:
+            return
+        self._stopping = True
+        self.engine.stop()
+        btn = self.start_btn if self.mode == "live" else self.test_btn
+        btn.configure(text="Stopping...", state="disabled")
+
+    def _engine_finished(self) -> None:
+        self._set_running_ui(None)
+        self.engine = None
+        self.mic_bar.set(0)
+        self.talk_label.configure(text="quiet", text_color=COLORS["info"])
+        self.live_label.configure(text="")
+        self._refresh_hints()
+
+    # -- messages from the engine ----------------------------------------------
+    def _poll(self) -> None:
+        engine = self.engine
+        if engine is not None:
+            for _ in range(200):
+                try:
+                    kind, a, b = engine.messages.get_nowait()
+                except queue.Empty:
+                    break
+                try:
+                    self._handle(kind, a, b)
+                except Exception:
+                    log.exception("handling %s", kind)
+            if self.engine is not None:
+                self.mic_bar.set(engine.mic_level())
+                if engine.ai_speaking():
+                    self.talk_label.configure(text="talking", text_color=COLORS["ai"])
+                else:
+                    self.talk_label.configure(text="quiet", text_color=COLORS["info"])
+                if self.mode == "live":
+                    self.info_label.configure(text=self._live_info())
+        self.after(50, self._poll)
+
+    def _live_info(self) -> str:
+        engine = self.engine
+        parts = []
+        if engine and engine.capture is not None and engine.capture.backend_name:
+            parts.append(f"Screen capture: {engine.capture.backend_name}")
+        if engine and engine.capture is not None:
+            parts.append("Game: paused" if engine.paused() else "Game: playing")
+        return "   ·   ".join(parts) + (f"\n{self._status_text}" if self._status_text else "")
+
+    def _handle(self, kind, a, b) -> None:
+        if kind == "status":
+            self._set_status(a, b or "")
+            if a == "error":
+                self._add_line("error", b)
+                if "api key" in (b or "").lower():
+                    self._show_banner(b, "Open Settings", lambda: self.open_settings(focus_key=True), color="#4c1414")
+                else:
+                    self._show_banner(b, None, None, color="#4c1414")
+                self._engine_finished()
+            elif a == "stopped":
+                self._engine_finished()
+                self._set_status("stopped", "")
+            elif a in ("live", "reconnecting") and b:
+                self._add_line("info" if a == "live" else "error", b)
+        elif kind == "line":
+            if a == "you_partial":
+                self.live_label.configure(text=f"You: {b}", text_color=COLORS["you"])
+            elif a == "ai_partial":
+                self.live_label.configure(text=f"Pitchside: {b}", text_color=COLORS["ai"])
+            else:
+                if a in ("you", "ai"):
+                    self.live_label.configure(text="")
+                self._add_line(a, b)
+        elif kind == "image":
+            self._show_preview(a, b)
+        elif kind == "capture":
+            self._add_line("info", f"Watching your screen (capture method: {a}).")
+        elif kind == "metrics":
+            m = a
+            ev = self.cfg.events
+            self.info_label.configure(
+                text=(
+                    f"Screen movement {m.scene_diff:4.1f}  (frozen below {ev.pause_threshold:g})\n"
+                    f"Score box changing {m.roi_motion:4.1f}%  (still below {ev.score_still_threshold:g}%)\n"
+                    f"Score box vs last score {m.roi_vs_baseline:4.1f}%  (new score at {ev.score_change_threshold:g}%)"
+                    + ("\nGame looks paused" if m.paused else "")
+                )
+            )
+
+    def _show_preview(self, jpeg: bytes, label: str) -> None:
+        img = Image.open(io.BytesIO(jpeg)).convert("RGB")
+        scale = min((PREVIEW_W - 8) / img.width, (PREVIEW_H - 8) / img.height)
+        size = (max(1, int(img.width * scale)), max(1, int(img.height * scale)))
+        self._preview_image = ctk.CTkImage(img, size=size)
+        self.preview.configure(image=self._preview_image, text="")
+        self._last_image_at = time.monotonic()
+        self._image_label_text = label
+        self._update_caption()
+
+    def _update_caption(self) -> None:
+        if self._last_image_at is None:
+            self.preview_caption.configure(text="")
+            return
+        if self.mode == "watch":
+            self.preview_caption.configure(text=self._image_label_text)
+        else:
+            ago = _ago(time.monotonic() - self._last_image_at)
+            self.preview_caption.configure(text=f"Last {self._image_label_text} sent to the AI {ago}")
+
+    def _tick(self) -> None:
+        self._update_caption()
+        self.after(1000, self._tick)
+
+    # -- windows -----------------------------------------------------------------
+    def open_settings(self, focus_key: bool = False) -> None:
+        SettingsWindow(self, focus_key=focus_key)
+
+    def open_calibrate(self) -> None:
+        if self.engine is not None and self.engine.running:
+            return
+        CalibrateWindow(self)
+
+    def on_close(self) -> None:
+        if self.engine is not None and self.engine.running:
+            self.engine.stop()
+            self.engine.join(timeout=3)
+        self.destroy()
+
+    def report_callback_exception(self, exc, val, tb) -> None:
+        log.error("UI error", exc_info=(exc, val, tb))
+        messagebox.showerror("Pitchside", f"Something went wrong:\n\n{val}\n\nDetails are in pitchside.log.")
+
+
+class _Dialog(ctk.CTkToplevel):
+    def __init__(self, app: PitchsideApp, title: str, size: str):
+        super().__init__(app)
+        self.app = app
+        self.title(title)
+        w, h = (int(v) for v in size.split("x"))
+        app.update_idletasks()
+        x = app.winfo_rootx() + max(0, (app.winfo_width() - w) // 2)
+        y = app.winfo_rooty() + max(0, (app.winfo_height() - h) // 3)
+        self.geometry(f"{size}+{x}+{y}")
+        self.transient(app)
+        _set_window_icon(self)
+        self.after(150, self._grab)
+
+    def _grab(self) -> None:
+        try:
+            self.lift()
+            self.focus_force()
+            self.grab_set()
+        except tk.TclError:
+            self.after(150, self._grab)
+
+
+class SettingsWindow(_Dialog):
+    def __init__(self, app: PitchsideApp, focus_key: bool = False):
+        super().__init__(app, "Pitchside settings", "620x600")
+        self.resizable(False, False)
+        cfg = app._load_config()
+        self.cfg = cfg
+        self.grid_columnconfigure(0, weight=1)
+        self.grid_rowconfigure(0, weight=1)
+
+        tabs = ctk.CTkTabview(self)
+        tabs.grid(row=0, column=0, sticky="nsew", padx=16, pady=(8, 0))
+        general = tabs.add("General")
+        game = tabs.add("Game")
+        audio = tabs.add("Audio")
+        for tab in (general, game, audio):
+            tab.grid_columnconfigure(1, weight=1)
+
+        # General
+        r = 0
+        ctk.CTkLabel(general, text="Gemini API key", font=_font(13, "bold")).grid(row=r, column=0, sticky="w", pady=(10, 2))
+        r += 1
+        self.key_entry = ctk.CTkEntry(general, show="•", placeholder_text="Paste your key here")
+        self.key_entry.insert(0, cfg.ai.api_key)
+        self.key_entry.grid(row=r, column=0, columnspan=2, sticky="ew")
+        self.show_key = ctk.CTkCheckBox(general, text="Show", width=60, command=self._toggle_key)
+        self.show_key.grid(row=r, column=2, padx=(8, 0))
+        r += 1
+        key_row = ctk.CTkFrame(general, fg_color="transparent")
+        key_row.grid(row=r, column=0, columnspan=3, sticky="ew", pady=(4, 0))
+        ctk.CTkButton(key_row, text="Get a free key", width=120, height=26, command=lambda: webbrowser.open(GEMINI_KEY_URL)).pack(side="left")
+        env_note = (
+            "The GEMINI_API_KEY environment variable is set on this PC and is used instead of this box."
+            if os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+            else "Saved in config.toml on this PC only. It's never uploaded to GitHub."
+        )
+        ctk.CTkLabel(key_row, text=env_note, font=_font(11), text_color=COLORS["info"], wraplength=400, justify="left").pack(
+            side="left", padx=10
+        )
+        r += 1
+        ctk.CTkLabel(general, text="Voice", font=_font(13, "bold")).grid(row=r, column=0, sticky="w", pady=(18, 2))
+        r += 1
+        self.voice = ctk.CTkComboBox(general, values=VOICES)
+        self.voice.set(cfg.ai.voice)
+        self.voice.grid(row=r, column=0, sticky="w")
+        r += 1
+        ctk.CTkLabel(general, text="Tell Pitchside about you (optional)", font=_font(13, "bold")).grid(
+            row=r, column=0, columnspan=3, sticky="w", pady=(18, 2)
+        )
+        r += 1
+        self.persona = ctk.CTkTextbox(general, height=80, wrap="word")
+        self.persona.insert("1.0", cfg.ai.persona)
+        self.persona.grid(row=r, column=0, columnspan=3, sticky="ew")
+        r += 1
+        ctk.CTkLabel(
+            general,
+            text='For example: "I support Arsenal and play Career Mode. Be a bit cheeky."',
+            font=_font(11),
+            text_color=COLORS["info"],
+        ).grid(row=r, column=0, columnspan=3, sticky="w")
+        r += 1
+        ctk.CTkLabel(general, text="Model", font=_font(13, "bold")).grid(row=r, column=0, sticky="w", pady=(18, 2))
+        r += 1
+        self.model = ctk.CTkEntry(general)
+        self.model.insert(0, cfg.ai.model)
+        self.model.grid(row=r, column=0, columnspan=2, sticky="ew")
+
+        # Game
+        r = 0
+        ctk.CTkLabel(game, text="Send a screenshot every", font=_font(13, "bold")).grid(row=r, column=0, sticky="w", pady=(10, 2))
+        self.interval_value = ctk.CTkLabel(game, text="")
+        self.interval_value.grid(row=r, column=1, sticky="e", pady=(10, 2))
+        r += 1
+        self.interval = ctk.CTkSlider(game, from_=1, to=5, number_of_steps=8, command=self._interval_changed)
+        self.interval.set(min(5, max(1, cfg.stream.ambient_every_seconds)))
+        self.interval.grid(row=r, column=0, columnspan=2, sticky="ew")
+        self._interval_changed(self.interval.get())
+        r += 1
+        ctk.CTkLabel(
+            game, text="More often = Pitchside keeps up better, but costs more.", font=_font(11), text_color=COLORS["info"]
+        ).grid(row=r, column=0, columnspan=2, sticky="w")
+        r += 1
+        ctk.CTkLabel(game, text="Image detail", font=_font(13, "bold")).grid(row=r, column=0, sticky="w", pady=(18, 2))
+        self.detail = ctk.CTkOptionMenu(game, values=list(DETAIL_CHOICES))
+        self.detail.set(next((k for k, v in DETAIL_CHOICES.items() if v == cfg.ai.media_resolution), "Normal"))
+        self.detail.grid(row=r, column=1, sticky="e", pady=(18, 2))
+        r += 1
+        ctk.CTkLabel(game, text="Chime in on its own", font=_font(13, "bold")).grid(row=r, column=0, sticky="w", pady=(14, 2))
+        self.chime = ctk.CTkOptionMenu(game, values=list(CHIME_CHOICES))
+        nudge = cfg.stream.nudge_every_seconds
+        self.chime.set(next((k for k, v in CHIME_CHOICES.items() if v == nudge), "Off" if not nudge else f"Every {nudge:g} seconds"))
+        self.chime.grid(row=r, column=1, sticky="e", pady=(14, 2))
+        r += 1
+        self.talk_pause = ctk.CTkSwitch(game, text="Say something when I pause or unpause")
+        if cfg.stream.talk_on_pause:
+            self.talk_pause.select()
+        self.talk_pause.grid(row=r, column=0, columnspan=2, sticky="w", pady=(14, 2))
+        r += 1
+        self.proactive = ctk.CTkSwitch(game, text="Let it speak up when it sees something (experimental)")
+        if cfg.ai.proactive_video:
+            self.proactive.select()
+        self.proactive.grid(row=r, column=0, columnspan=2, sticky="w", pady=(10, 2))
+        r += 1
+        ctk.CTkLabel(game, text="Monitor FIFA is on", font=_font(13, "bold")).grid(row=r, column=0, sticky="w", pady=(18, 2))
+        monitors = ["Main monitor", "Monitor 2", "Monitor 3", "Monitor 4"]
+        self.monitor = ctk.CTkOptionMenu(game, values=monitors)
+        self.monitor.set(monitors[min(cfg.capture.monitor, 3)])
+        self.monitor.grid(row=r, column=1, sticky="e", pady=(18, 2))
+
+        # Audio
+        from .audio import device_names
+
+        r = 0
+        ins = [DEFAULT_DEVICE] + device_names("input")
+        outs = [DEFAULT_DEVICE] + device_names("output")
+        ctk.CTkLabel(audio, text="Microphone", font=_font(13, "bold")).grid(row=r, column=0, sticky="w", pady=(10, 2))
+        r += 1
+        self.mic = ctk.CTkOptionMenu(audio, values=ins, dynamic_resizing=False, width=520)
+        self.mic.set(cfg.audio.input_device or DEFAULT_DEVICE)
+        self.mic.grid(row=r, column=0, columnspan=2, sticky="w")
+        r += 1
+        ctk.CTkLabel(audio, text="Speakers or headphones", font=_font(13, "bold")).grid(row=r, column=0, sticky="w", pady=(18, 2))
+        r += 1
+        self.spk = ctk.CTkOptionMenu(audio, values=outs, dynamic_resizing=False, width=520)
+        self.spk.set(cfg.audio.output_device or DEFAULT_DEVICE)
+        self.spk.grid(row=r, column=0, columnspan=2, sticky="w")
+        r += 1
+        self.mute = ctk.CTkSwitch(audio, text="I'm using speakers: mute my mic while Pitchside talks")
+        if cfg.audio.mute_mic_while_ai_speaks:
+            self.mute.select()
+        self.mute.grid(row=r, column=0, columnspan=2, sticky="w", pady=(18, 2))
+        r += 1
+        ctk.CTkLabel(
+            audio,
+            text="Headphones work best: with speakers the mic hears the game and Pitchside's own voice.",
+            font=_font(11),
+            text_color=COLORS["info"],
+            wraplength=520,
+            justify="left",
+        ).grid(row=r, column=0, columnspan=2, sticky="w")
+
+        # footer
+        foot = ctk.CTkFrame(self, fg_color="transparent")
+        foot.grid(row=1, column=0, sticky="ew", padx=16, pady=12)
+        foot.grid_columnconfigure(0, weight=1)
+        self.error = ctk.CTkLabel(foot, text="", text_color=COLORS["error"], anchor="w", wraplength=330, justify="left")
+        self.error.grid(row=0, column=0, sticky="ew")
+        ctk.CTkButton(foot, text="Cancel", width=90, fg_color="#374151", hover_color="#4b5563", command=self.destroy).grid(
+            row=0, column=1, padx=6
+        )
+        ctk.CTkButton(foot, text="Save", width=90, command=self._save).grid(row=0, column=2)
+        if app.engine is not None and app.engine.running:
+            self.error.configure(text="Changes apply the next time you press Start.", text_color=COLORS["info"])
+        if focus_key:
+            self.after(250, self.key_entry.focus_set)
+
+    def _toggle_key(self) -> None:
+        self.key_entry.configure(show="" if self.show_key.get() else "•")
+
+    def _interval_changed(self, value) -> None:
+        self.interval_value.configure(text=f"{float(value):g} seconds")
+
+    def _save(self) -> None:
+        cfg = self.cfg
+        cfg.ai.api_key = self.key_entry.get().strip()
+        cfg.ai.voice = self.voice.get().strip() or "Kore"
+        cfg.ai.persona = self.persona.get("1.0", "end").strip()
+        cfg.ai.model = self.model.get().strip() or Config().ai.model
+        cfg.ai.media_resolution = DETAIL_CHOICES.get(self.detail.get(), "default")
+        cfg.ai.proactive_video = bool(self.proactive.get())
+        cfg.stream.ambient_every_seconds = round(float(self.interval.get()) * 2) / 2
+        chime = self.chime.get()
+        if chime in CHIME_CHOICES:
+            cfg.stream.nudge_every_seconds = float(CHIME_CHOICES[chime])
+        cfg.stream.talk_on_pause = bool(self.talk_pause.get())
+        cfg.capture.monitor = ["Main monitor", "Monitor 2", "Monitor 3", "Monitor 4"].index(self.monitor.get())
+        cfg.audio.input_device = "" if self.mic.get() == DEFAULT_DEVICE else self.mic.get()
+        cfg.audio.output_device = "" if self.spk.get() == DEFAULT_DEVICE else self.spk.get()
+        cfg.audio.mute_mic_while_ai_speaks = bool(self.mute.get())
+        try:
+            self.app.save_config(cfg)
+        except (ConfigError, OSError) as exc:
+            self.error.configure(text=f"Couldn't save: {exc}", text_color=COLORS["error"])
+            return
+        self.destroy()
+
+
+class CalibrateWindow(_Dialog):
+    """Take a screenshot, then drag a box around the score."""
+
+    CANVAS_W, CANVAS_H = 960, 540
+    DELAY = 5
+
+    def __init__(self, app: PitchsideApp):
+        super().__init__(app, "Calibrate scoreboard", "1000x760")
+        self.frame = None
+        self.photo = None
+        self.scale = 1.0
+        self.offset = (0, 0)
+        self.start = None
+        self.rect = None
+        self.box = None
+        self.grid_columnconfigure(0, weight=1)
+
+        self.step = ctk.CTkLabel(self, text="", font=_font(14), justify="left", anchor="w", wraplength=940)
+        self.step.grid(row=0, column=0, sticky="ew", padx=20, pady=(16, 8))
+        row = ctk.CTkFrame(self, fg_color="transparent")
+        row.grid(row=1, column=0, sticky="ew", padx=20)
+        self.capture_btn = ctk.CTkButton(row, text=f"Capture in {self.DELAY} seconds", command=self._capture)
+        self.capture_btn.pack(side="left")
+        ctk.CTkButton(
+            row, text="Use a screenshot file...", fg_color="#374151", hover_color="#4b5563", command=self._open_file
+        ).pack(side="left", padx=10)
+
+        self.canvas = tk.Canvas(self, width=self.CANVAS_W, height=self.CANVAS_H, bg="#111827", highlightthickness=0, cursor="crosshair")
+        self.canvas.grid(row=2, column=0, padx=20, pady=12)
+        self.canvas.bind("<ButtonPress-1>", self._press)
+        self.canvas.bind("<B1-Motion>", self._drag)
+        self.canvas.bind("<ButtonRelease-1>", self._release)
+
+        bottom = ctk.CTkFrame(self, fg_color="transparent")
+        bottom.grid(row=3, column=0, sticky="ew", padx=20, pady=(0, 16))
+        bottom.grid_columnconfigure(1, weight=1)
+        self.zoom = ctk.CTkLabel(bottom, text="", width=240, height=70, fg_color="#111827", corner_radius=8)
+        self.zoom.grid(row=0, column=0, rowspan=2)
+        self.zoom_text = ctk.CTkLabel(bottom, text="", anchor="w", justify="left", text_color=COLORS["info"], wraplength=440)
+        self.zoom_text.grid(row=0, column=1, sticky="ew", padx=14)
+        ctk.CTkButton(bottom, text="Cancel", width=90, fg_color="#374151", hover_color="#4b5563", command=self.destroy).grid(
+            row=0, column=2, padx=6
+        )
+        self.save_btn = ctk.CTkButton(bottom, text="Save", width=90, state="disabled", command=self._save)
+        self.save_btn.grid(row=0, column=3)
+        self._intro()
+
+    def _intro(self) -> None:
+        self.step.configure(
+            text="1. Start a match in FIFA 19 so the scoreboard is on screen.\n"
+            f"2. Press Capture, then switch to FIFA. Pitchside takes a screenshot after {self.DELAY} seconds and comes back.\n"
+            "3. Drag a tight box around the two score numbers. Leave the match clock out."
+        )
+        self.canvas.delete("all")
+        self.canvas.create_text(
+            self.CANVAS_W // 2, self.CANVAS_H // 2, text="Your screenshot will appear here", fill="#6b7280", font=("TkDefaultFont", 14)
+        )
+
+    # -- getting a screenshot ----------------------------------------------------
+    def _capture(self) -> None:
+        self.capture_btn.configure(state="disabled")
+        self.grab_release()
+        self.withdraw()
+        self.app.iconify()
+        self.after(self.DELAY * 1000, self._do_capture)
+
+    def _do_capture(self) -> None:
+        from .calibrate import grab_screenshot
+
+        result: dict = {}
+
+        def work() -> None:
+            try:
+                result["frame"] = grab_screenshot(self.app.cfg)
+            except Exception as exc:
+                result["error"] = exc
+
+        t = threading.Thread(target=work, daemon=True)
+        t.start()
+
+        def check() -> None:
+            if t.is_alive():
+                self.after(50, check)
+                return
+            self.app.deiconify()
+            self.deiconify()
+            self.capture_btn.configure(state="normal")
+            self._grab()
+            if "error" in result:
+                self.step.configure(text=f"Couldn't take a screenshot: {result['error']}")
+            else:
+                self._show(result["frame"])
+
+        check()
+
+    def _open_file(self) -> None:
+        import cv2
+
+        path = filedialog.askopenfilename(
+            parent=self, title="Pick a FIFA screenshot", filetypes=[("Images", "*.png *.jpg *.jpeg *.bmp"), ("All files", "*.*")]
+        )
+        if not path:
+            return
+        frame = cv2.imread(path)
+        if frame is None:
+            self.step.configure(text="Couldn't open that image.")
+            return
+        self._show(frame)
+
+    # -- drawing the box -----------------------------------------------------------
+    def _show(self, frame_bgr) -> None:
+        self.frame = frame_bgr
+        h, w = frame_bgr.shape[:2]
+        self.scale = min(self.CANVAS_W / w, self.CANVAS_H / h)
+        dw, dh = int(w * self.scale), int(h * self.scale)
+        self.offset = ((self.CANVAS_W - dw) // 2, (self.CANVAS_H - dh) // 2)
+        rgb = Image.fromarray(frame_bgr[:, :, ::-1]).resize((dw, dh), Image.LANCZOS)
+        self.photo = ImageTk.PhotoImage(rgb)
+        self.canvas.delete("all")
+        self.canvas.create_image(self.offset[0], self.offset[1], image=self.photo, anchor="nw")
+        self.step.configure(
+            text="Drag a tight box around the two score numbers only (not the clock). "
+            "The yellow box is where Pitchside looks now. Then press Save."
+        )
+        x0, y0, x1, y1 = self._box_to_canvas(self.app.cfg.events.score_box)
+        self.canvas.create_rectangle(x0, y0, x1, y1, outline="#fbbf24", width=2, dash=(4, 3))
+        self.box = None
+        self.save_btn.configure(state="disabled")
+        self._update_zoom(self.app.cfg.events.score_box, "Current box")
+
+    def _box_to_canvas(self, box):
+        h, w = self.frame.shape[:2]
+        ox, oy = self.offset
+        return (
+            ox + box[0] * w * self.scale,
+            oy + box[1] * h * self.scale,
+            ox + (box[0] + box[2]) * w * self.scale,
+            oy + (box[1] + box[3]) * h * self.scale,
+        )
+
+    def _canvas_to_box(self, x0, y0, x1, y1):
+        h, w = self.frame.shape[:2]
+        ox, oy = self.offset
+        fx0 = (min(x0, x1) - ox) / (w * self.scale)
+        fy0 = (min(y0, y1) - oy) / (h * self.scale)
+        fx1 = (max(x0, x1) - ox) / (w * self.scale)
+        fy1 = (max(y0, y1) - oy) / (h * self.scale)
+        fx0, fy0 = max(0.0, fx0), max(0.0, fy0)
+        fx1, fy1 = min(1.0, fx1), min(1.0, fy1)
+        return [fx0, fy0, fx1 - fx0, fy1 - fy0]
+
+    def _press(self, e) -> None:
+        if self.frame is None:
+            return
+        self.start = (e.x, e.y)
+        if self.rect:
+            self.canvas.delete(self.rect)
+        self.rect = self.canvas.create_rectangle(e.x, e.y, e.x, e.y, outline="#22d3ee", width=2)
+
+    def _drag(self, e) -> None:
+        if self.start and self.rect:
+            self.canvas.coords(self.rect, self.start[0], self.start[1], e.x, e.y)
+
+    def _release(self, e) -> None:
+        if not self.start or self.frame is None:
+            return
+        x0, y0 = self.start
+        self.start = None
+        if abs(e.x - x0) < 4 or abs(e.y - y0) < 4:
+            return
+        box = self._canvas_to_box(x0, y0, e.x, e.y)
+        if box[2] <= 0 or box[3] <= 0:
+            return
+        self.box = box
+        self.save_btn.configure(state="normal")
+        self._update_zoom(box, "Your new box")
+
+    def _update_zoom(self, box, title: str) -> None:
+        from .events import crop_fraction
+
+        crop = crop_fraction(self.frame, box)
+        if crop.size == 0:
+            return
+        img = Image.fromarray(crop[:, :, ::-1])
+        scale = min(240 / img.width, 70 / img.height)
+        size = (max(1, int(img.width * scale)), max(1, int(img.height * scale)))
+        self._zoom_img = ctk.CTkImage(img, size=size)
+        self.zoom.configure(image=self._zoom_img, text="")
+        self.zoom_text.configure(
+            text=f"{title}, zoomed in. It should show just the score numbers, for example 1 - 0."
+        )
+
+    def _save(self) -> None:
+        if not self.box:
+            return
+        cfg = self.app._load_config()
+        cfg.events.score_box = [round(v, 4) for v in self.box]
+        try:
+            self.app.save_config(cfg)
+        except (ConfigError, OSError) as exc:
+            self.zoom_text.configure(text=f"Couldn't save: {exc}", text_color=COLORS["error"])
+            return
+        self.app._add_line("info", "Scoreboard position saved. Try Test detection and score a goal to check it.")
+        self.destroy()
+
+
+def _windows_app_id() -> None:
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("hopeloy17.pitchside")
+        except Exception:
+            pass
+
+
+def main(config_path: str | None = None, engine_kwargs: dict | None = None) -> None:
+    path = Path(config_path) if config_path else settings_path()
+    setup_logging(path.parent / "pitchside.log")
+    log.info("Pitchside %s starting (settings: %s)", __version__, path)
+    _windows_app_id()
+    app = PitchsideApp(path, engine_kwargs=engine_kwargs)
+    app.mainloop()
+
+
+if __name__ == "__main__":
+    main()

@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 import argparse
-import asyncio
-import os
+import queue
 import sys
 import time
 from pathlib import Path
@@ -22,7 +21,8 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--config", default="config.toml", help="settings file (default: config.toml)")
     p.add_argument("--version", action="version", version=f"pitchside {__version__}")
     sub = p.add_subparsers(dest="cmd")
-    sub.add_parser("run", help="start the voice buddy (the default)")
+    sub.add_parser("run", help="start the voice buddy in this terminal (the default)")
+    sub.add_parser("app", help="open the Pitchside window")
     w = sub.add_parser("watch", help="test goal/pause detection without the AI (free)")
     w.add_argument("--debug", action="store_true", help="print the detection numbers twice a second")
     w.add_argument("--save-cards", metavar="FOLDER", help="save the image the AI would get for each goal")
@@ -109,62 +109,49 @@ def cmd_watch(args) -> None:
         cap.join(timeout=2)
 
 
-async def _run(cfg) -> None:
-    from .audio import Microphone, Speaker
-    from .capture import CaptureThread
-    from .session import LiveBuddy
+def cmd_run(args) -> None:
+    from .engine import Engine
+    from .session import format_line
 
+    cfg = _load(args.config)
     if not cfg.api_key():
         raise SystemExit(
             "[pitchside] No Gemini API key found. Set the GEMINI_API_KEY environment "
             "variable (see the README), or put api_key in config.toml."
         )
-    loop = asyncio.get_running_loop()
-    buffer = FrameBuffer()
-    speaker = Speaker(cfg.audio.output_device)
-    mic = Microphone(
-        loop,
-        cfg.audio.input_device,
-        muted=lambda: cfg.audio.mute_mic_while_ai_speaks and speaker.playing,
-    )
-    buddy = LiveBuddy(cfg, buffer, speaker, mic.queue, say=print)
-    buddy.client()  # fail early if there's no API key
-
-    cap = CaptureThread(
-        cfg.capture,
-        cfg.events,
-        buffer,
-        on_event=lambda ev: loop.call_soon_threadsafe(buddy.push_event, ev),
-    )
-    buddy.is_paused = lambda: cap.detector.paused
-    cap.start()
-    await loop.run_in_executor(None, cap.ready.wait)
-    if cap.failed:
-        raise SystemExit(f"[pitchside] {cap.failed}")
-    print(f"[pitchside] watching the screen with {cap.backend_name}; connecting to {cfg.ai.model}...")
-
-    speaker.start()
-    mic.start()
+    engine = Engine(cfg)
+    engine.start()
+    exit_code = 0
     try:
-        await buddy.run_forever()
-    finally:
-        cap.stop()
-        mic.close()
-        speaker.close()
-
-
-def cmd_run(args) -> None:
-    cfg = _load(args.config)
-    try:
-        asyncio.run(_run(cfg))
+        while True:
+            try:
+                kind, a, b = engine.messages.get(timeout=0.2)
+            except queue.Empty:
+                if not engine.running:
+                    break
+                continue
+            if kind == "status":
+                print(f"[pitchside] {b}")
+                if a == "error":
+                    exit_code = 1
+                if a in ("stopped", "error"):
+                    break
+            elif kind == "line" and not a.endswith("_partial"):
+                print(format_line(a, b))
+            elif kind == "capture":
+                print(f"[pitchside] watching the screen with {a}")
     except KeyboardInterrupt:
         print("\n[pitchside] bye!")
-    except SystemExit:
-        raise
-    except Exception as exc:
-        if os.environ.get("PITCHSIDE_DEBUG"):
-            raise
-        raise SystemExit(f"[pitchside] stopped: {type(exc).__name__}: {exc}\n(set PITCHSIDE_DEBUG=1 for the full error)")
+        engine.stop()
+        engine.join(timeout=5)
+    if exit_code:
+        raise SystemExit(exit_code)
+
+
+def cmd_app(args) -> None:
+    from .gui import main as gui_main
+
+    gui_main(args.config if args.config != "config.toml" else None)
 
 
 def main(argv=None) -> None:
@@ -176,6 +163,8 @@ def main(argv=None) -> None:
         cmd_calibrate(args)
     elif cmd == "watch":
         cmd_watch(args)
+    elif cmd == "app":
+        cmd_app(args)
     else:
         cmd_run(args)
 

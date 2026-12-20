@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import threading
+
+import numpy as np
 
 MIC_RATE = 16_000
 SPEAKER_RATE = 24_000
@@ -22,6 +25,36 @@ def list_devices() -> str:
     import sounddevice as sd
 
     return str(sd.query_devices())
+
+
+def device_names(kind: str) -> list[str]:
+    """Microphones (kind="input") or speakers (kind="output") as
+    "Name, Host API" strings, which sounddevice matches exactly.
+    Only the default host API is listed, so each device appears once."""
+    try:
+        import sounddevice as sd
+
+        default_api = sd.query_devices(kind=kind)["hostapi"]
+        api_name = sd.query_hostapis(default_api)["name"]
+        names = []
+        for info in sd.query_devices():
+            if info["hostapi"] == default_api and info[f"max_{kind}_channels"] > 0:
+                names.append(f"{info['name']}, {api_name}")
+        return names
+    except Exception:  # no audio system, or sounddevice missing
+        return []
+
+
+def level_from_pcm(pcm: bytes) -> float:
+    """Loudness of 16-bit audio on a 0..1 scale that looks right on a meter."""
+    samples = np.frombuffer(pcm, dtype=np.int16)
+    if samples.size == 0:
+        return 0.0
+    rms = math.sqrt(float(np.mean(samples.astype(np.float32) ** 2)))
+    if rms < 1:
+        return 0.0
+    db = 20 * math.log10(rms / 32768)  # -90 .. 0
+    return max(0.0, min(1.0, (db + 60) / 60))
 
 
 class Speaker:
@@ -78,6 +111,7 @@ class Microphone:
         import sounddevice as sd
 
         self.queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=100)
+        self.level = 0.0  # 0..1, for a level meter
         self._loop = loop
         self._muted = muted
         self._stream = sd.RawInputStream(
@@ -90,9 +124,11 @@ class Microphone:
         )
 
     def _callback(self, indata, frames, time_info, status) -> None:
+        data = bytes(indata)
+        self.level = level_from_pcm(data)
         if self._muted():
             return
-        self._loop.call_soon_threadsafe(self._push, bytes(indata))
+        self._loop.call_soon_threadsafe(self._push, data)
 
     def _push(self, data: bytes) -> None:
         if self.queue.full():  # if we fall behind, drop the oldest audio

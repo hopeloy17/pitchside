@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
 from dataclasses import dataclass, field, fields, is_dataclass
 from pathlib import Path
@@ -152,6 +153,108 @@ def validate(cfg: Config) -> None:
         raise ConfigError("[stream] nudge_every_seconds can't be negative (use 0 for off)")
     if cfg.capture.send_size < 256:
         raise ConfigError("[capture] send_size should be at least 256")
+
+
+APP_DIR = Path(__file__).resolve().parent.parent  # the folder you downloaded pitchside into
+
+
+def _writable(folder: Path) -> bool:
+    try:
+        probe = folder / ".pitchside_write_test"
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink()
+        return True
+    except OSError:
+        return False
+
+
+def data_dir() -> Path:
+    """Where the app keeps its settings and log: the pitchside folder itself,
+    or your user profile if that folder can't be written to."""
+    if _writable(APP_DIR):
+        return APP_DIR
+    base = Path(os.environ.get("APPDATA") or Path.home() / ".config")
+    folder = base / "Pitchside"
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
+
+def settings_path() -> Path:
+    return data_dir() / "config.toml"
+
+
+def _toml_value(value) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return repr(round(value, 6)) if isinstance(value, float) else str(value)
+    if isinstance(value, list):
+        return "[" + ", ".join(_toml_value(v) for v in value) + "]"
+    text = str(value)
+    escaped = (
+        text.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+    )
+    return f'"{escaped}"'
+
+
+def update_text(text: str, cfg: Config) -> str:
+    """Write cfg's values into existing config text, keeping comments and layout.
+    Settings that aren't in the text yet are added to their section."""
+    lines = text.splitlines()
+    wanted = {
+        section.name: {f.name: getattr(getattr(cfg, section.name), f.name) for f in fields(getattr(cfg, section.name))}
+        for section in fields(cfg)
+    }
+    done: dict[str, set] = {name: set() for name in wanted}
+    section_end: dict[str, int] = {}
+    current = None
+    out: list[str] = []
+    for line in lines:
+        stripped = line.strip()
+        header = re.match(r"^\[([A-Za-z0-9_]+)\]\s*(#.*)?$", stripped)
+        if header:
+            current = header.group(1)
+            out.append(line)
+            section_end[current] = len(out)
+            continue
+        m = re.match(r"^(\s*)([A-Za-z0-9_]+)(\s*=\s*)(.*)$", line)
+        if m and current in wanted and m.group(2) in wanted[current]:
+            key = m.group(2)
+            out.append(f"{m.group(1)}{key}{m.group(3)}{_toml_value(wanted[current][key])}")
+            done[current].add(key)
+            section_end[current] = len(out)
+            continue
+        out.append(line)
+        if current is not None and stripped and not stripped.startswith("#"):
+            section_end[current] = len(out)
+
+    inserts: dict[int, list[str]] = {}
+    tail: list[str] = []
+    for name, values in wanted.items():
+        missing = [f"{k} = {_toml_value(v)}" for k, v in values.items() if k not in done[name]]
+        if not missing:
+            continue
+        if name in section_end:
+            inserts.setdefault(section_end[name], []).extend(missing)
+        else:
+            tail += ["", f"[{name}]"] + missing
+    for pos in sorted(inserts, reverse=True):
+        out[pos:pos] = inserts[pos]
+    result = "\n".join(out + tail).strip("\n") + "\n"
+    return result
+
+
+def save(cfg: Config, path: str | os.PathLike) -> None:
+    validate(cfg)
+    p = Path(path)
+    text = p.read_text(encoding="utf-8") if p.exists() else ""
+    if not text:
+        example = APP_DIR / "config.example.toml"
+        if example.exists():
+            text = example.read_text(encoding="utf-8")
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(update_text(text, cfg), encoding="utf-8")
+    os.replace(tmp, p)
 
 
 def load(path: str | os.PathLike | None = None) -> Config:

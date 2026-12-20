@@ -10,7 +10,7 @@ from pathlib import Path
 
 import cv2
 
-from .capture import ScreenGrabber
+from .capture import CaptureError, ScreenGrabber
 from .config import Config
 
 EXAMPLE = Path(__file__).resolve().parent.parent / "config.example.toml"
@@ -44,6 +44,20 @@ def box_from_selection(x: int, y: int, w: int, h: int, scale: float, frame_w: in
     ]
 
 
+def grab_screenshot(cfg: Config):
+    """One screenshot of the configured monitor (BGR)."""
+    grabber = ScreenGrabber(cfg.capture.backend, cfg.capture.monitor)
+    try:
+        for _ in range(40):  # dxcam can return nothing for the first moment
+            frame = grabber.grab()
+            if frame is not None:
+                return frame.copy()
+            time.sleep(0.05)
+    finally:
+        grabber.close()
+    raise CaptureError("couldn't capture the screen")
+
+
 def calibrate(cfg: Config, config_path: Path, image_path: str | None = None, delay: int = 5) -> None:
     if image_path:
         frame = cv2.imread(image_path)
@@ -54,18 +68,10 @@ def calibrate(cfg: Config, config_path: Path, image_path: str | None = None, del
         for i in range(delay, 0, -1):
             print(f"  {i}...")
             time.sleep(1)
-        grabber = ScreenGrabber(cfg.capture.backend, cfg.capture.monitor)
         try:
-            frame = None
-            for _ in range(20):  # dxcam can return nothing for the first moment
-                frame = grabber.grab()
-                if frame is not None:
-                    break
-                time.sleep(0.05)
-        finally:
-            grabber.close()
-        if frame is None:
-            raise SystemExit("couldn't capture the screen")
+            frame = grab_screenshot(cfg)
+        except CaptureError as exc:
+            raise SystemExit(str(exc))
 
     fh, fw = frame.shape[:2]
     scale = min(1.0, 1280 / fw)
