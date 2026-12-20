@@ -28,8 +28,7 @@ class AIConfig:
     # Detail level for images: "default", "low", "medium" or "high".
     # "low" costs less but the AI may struggle to read the scoreboard.
     media_resolution: str = "default"
-    # Experimental: lets the model speak up on its own when it sees something,
-    # if the model supports it.
+    # Encourage the AI to react to what it sees without being asked.
     proactive_video: bool = False
 
 

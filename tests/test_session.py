@@ -312,3 +312,32 @@ def test_404_handshake_stops_with_a_clear_message(cfg):
     client, exc = asyncio.run(scenario())
     assert client.calls == 1  # no pointless retries
     assert "HTTP 404" in friendly_error(exc) and "live voice service" in friendly_error(exc)
+
+
+def test_speak_up_setting_never_sends_the_unsupported_proactivity_option(cfg):
+    """gemini-3.8-live closes the session with 1007 if proactive_video is sent."""
+    from google.genai import _common, _live_converters as lc
+    from google import genai
+    from google.genai import live
+
+    cfg.ai.proactive_video = True
+    conf = build_connect_config(cfg, None)
+    assert conf.proactivity is None
+    assert "speak up on your own" in conf.system_instruction
+
+    client = genai.Client(api_key="x", vertexai=False, http_options={"api_version": "v1beta"})
+    model = asyncio.run(live._t_live_connect_config(client._api_client, conf))
+    setup = _common.convert_to_dict(
+        lc._LiveConnectParameters_to_mldev(
+            api_client=client._api_client,
+            from_object=types.LiveConnectParameters(model="models/gemini-3.8-live", config=model).model_dump(exclude_none=True),
+        )
+    )
+    assert "proactiv" not in str(setup).lower()
+
+
+def test_unsupported_setting_error_is_explained():
+    from pitchside.engine import friendly_error
+
+    msg = friendly_error(Exception("1007 None. Proactive video is not supported for this model."))
+    assert "isn't supported by this model" in msg

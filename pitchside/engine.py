@@ -53,6 +53,11 @@ def friendly_error(exc: BaseException) -> str:
         return "Google didn't accept your Gemini API key. Check it in Settings."
     if "portaudio" in low or name == "PortAudioError" or "device" in low and ("input" in low or "output" in low):
         return f"Couldn't open your microphone or speakers ({text}). Pick them in Settings > Audio."
+    if "not supported" in low and ("model" in low or "1007" in low):
+        return (
+            f"Google says a setting isn't supported by this model: {text}. "
+            "Check Settings, or tell the Pitchside developer."
+        )
     if isinstance(exc, CaptureError):
         return f"Couldn't capture the screen: {text}"
     if "not found" in low and "model" in low:

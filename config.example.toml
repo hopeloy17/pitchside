@@ -13,7 +13,7 @@ api_key = ""
 persona = ""
 # "default", "low", "medium" or "high". "low" is cheaper but reads the scoreboard worse.
 media_resolution = "default"
-# Experimental: let the AI speak up on its own when it sees something.
+# Encourage the AI to react to what it sees without being asked.
 proactive_video = false
 
 [capture]

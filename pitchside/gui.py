@@ -605,7 +605,7 @@ class SettingsWindow(_Dialog):
             self.talk_pause.select()
         self.talk_pause.grid(row=r, column=0, columnspan=2, sticky="w", pady=(14, 2))
         r += 1
-        self.proactive = ctk.CTkSwitch(game, text="Let it speak up when it sees something (experimental)")
+        self.proactive = ctk.CTkSwitch(game, text="React to what it sees without being asked")
         if cfg.ai.proactive_video:
             self.proactive.select()
         self.proactive.grid(row=r, column=0, columnspan=2, sticky="w", pady=(10, 2))

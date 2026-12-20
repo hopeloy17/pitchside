@@ -136,8 +136,9 @@ def build_connect_config(cfg: Config, handle: str | None):
         kwargs["media_resolution"] = getattr(
             types.MediaResolution, f"MEDIA_RESOLUTION_{cfg.ai.media_resolution.upper()}"
         )
-    if cfg.ai.proactive_video:
-        kwargs["proactivity"] = types.ProactivityConfig(proactive_video=True)
+    # No "proactivity" option is sent: gemini-3.8-live always decides for itself
+    # when to speak, and rejects proactive_video with error 1007. The
+    # "speak up on its own" setting only changes the instructions above.
     return types.LiveConnectConfig(**kwargs)
 
 
