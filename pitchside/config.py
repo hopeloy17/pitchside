@@ -28,8 +28,16 @@ class AIConfig:
     # Detail level for images: "default", "low", "medium" or "high".
     # "low" costs less but the AI may struggle to read the scoreboard.
     media_resolution: str = "default"
-    # Encourage the AI to react to what it sees without being asked.
-    proactive_video: bool = False
+    # What you call the AI (it answers to this name), and what it calls you.
+    # You can also change both by voice: "call yourself Pierre", "call me Boss".
+    name: str = "Pitchside"
+    user_name: str = ""
+    # "hype" = hype man who celebrates goals and gives tips; "calm" = calm coach.
+    style: str = "hype"
+    # Which buttons tips should name: "xbox" or "playstation".
+    controller: str = "xbox"
+    # Accent for the AI's English, e.g. "French". Empty = no particular accent.
+    accent: str = "French"
 
 
 @dataclass
@@ -49,10 +57,10 @@ class StreamConfig:
     # Seconds between "background" frames sent to the AI so it keeps up with
     # the match. Lower = more aware but more expensive. Never below 1.0.
     ambient_every_seconds: float = 2.0
-    # If above 0, every N seconds the AI is invited to say something short
-    # about the match even if you haven't spoken. 0 = off.
-    nudge_every_seconds: float = 0.0
-    # Say something when you pause or unpause the game.
+    # Every N seconds the AI looks back over play and gives one tip, but only
+    # if it has spotted a clear pattern. 0 = no tips unless you ask.
+    tips_every_seconds: float = 120.0
+    # Give a quick review when you pause the game.
     talk_on_pause: bool = False
 
 
@@ -90,6 +98,11 @@ class AudioConfig:
     # Turn on if you use speakers instead of headphones, so the AI doesn't
     # hear itself. You won't be able to interrupt it while it talks.
     mute_mic_while_ai_speaks: bool = False
+    # Filters out clicks, taps and background noise so only your voice reaches
+    # the AI: "strong", "normal" or "off".
+    mic_filter: str = "strong"
+    # Talking over the AI makes it stop and listen. Turn off so it always finishes.
+    allow_interrupt: bool = True
 
 
 @dataclass
@@ -151,8 +164,14 @@ def validate(cfg: Config) -> None:
         raise ConfigError('[capture] backend must be "auto", "dxcam" or "mss"')
     if cfg.ai.media_resolution not in ("default", "low", "medium", "high"):
         raise ConfigError('[ai] media_resolution must be "default", "low", "medium" or "high"')
-    if cfg.stream.nudge_every_seconds < 0:
-        raise ConfigError("[stream] nudge_every_seconds can't be negative (use 0 for off)")
+    if cfg.stream.tips_every_seconds < 0:
+        raise ConfigError("[stream] tips_every_seconds can't be negative (use 0 for off)")
+    if cfg.audio.mic_filter not in ("strong", "normal", "off"):
+        raise ConfigError('[audio] mic_filter must be "strong", "normal" or "off"')
+    if cfg.ai.style not in ("hype", "calm"):
+        raise ConfigError('[ai] style must be "hype" or "calm"')
+    if cfg.ai.controller not in ("xbox", "playstation"):
+        raise ConfigError('[ai] controller must be "xbox" or "playstation"')
     if cfg.capture.send_size < 256:
         raise ConfigError("[capture] send_size should be at least 256")
 
@@ -220,6 +239,8 @@ def update_text(text: str, cfg: Config) -> str:
             section_end[current] = len(out)
             continue
         m = re.match(r"^(\s*)([A-Za-z0-9_]+)(\s*=\s*)(.*)$", line)
+        if m and current in wanted and m.group(2) not in wanted[current]:
+            continue  # a setting that no longer exists (e.g. after an update)
         if m and current in wanted and m.group(2) in wanted[current]:
             key = m.group(2)
             out.append(f"{m.group(1)}{key}{m.group(3)}{_toml_value(wanted[current][key])}")

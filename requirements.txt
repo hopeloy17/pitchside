@@ -4,6 +4,7 @@ opencv-python>=4.9
 mss>=9.0
 dxcam>=0.3.0; sys_platform == "win32"
 sounddevice>=0.4.6
+webrtcvad-wheels>=2.0.14
 customtkinter>=5.2,<7
 pillow>=10.0
 tomli>=2.0; python_version < "3.11"

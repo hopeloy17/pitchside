@@ -292,6 +292,14 @@ def test_gui_opens_and_runs_a_session():
             app.update()
             time.sleep(0.02)
         assert app.engine is None and app.start_btn.cget("text") == "Start"
+
+        # renaming by voice is saved and shown
+        saved = []
+        app.save_config = lambda cfg: (saved.append((cfg.ai.name, cfg.ai.user_name)), setattr(app, "cfg", cfg))
+        app._handle("names", "Pierre", "Boss")
+        assert saved == [("Pierre", "Boss")]
+        app._refresh_names()
+        assert "Pierre" in app.subtitle.cget("text") and "Boss" in app.subtitle.cget("text")
         assert not errors
     finally:
         app.destroy()

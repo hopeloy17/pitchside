@@ -137,7 +137,10 @@ def cmd_run(args) -> None:
                 if a in ("stopped", "error"):
                     break
             elif kind == "line" and not a.endswith("_partial"):
-                print(format_line(a, b))
+                print(format_line(a, b, cfg.ai.name or "Pitchside"))
+            elif kind == "names":
+                _save_names(args.config, a, b)
+                print(f"[pitchside] names saved: it's called {a}" + (f", and it calls you {b}" if b else ""))
             elif kind == "capture":
                 print(f"[pitchside] watching the screen with {a}")
     except KeyboardInterrupt:
@@ -146,6 +149,17 @@ def cmd_run(args) -> None:
         engine.join(timeout=5)
     if exit_code:
         raise SystemExit(exit_code)
+
+
+def _save_names(path: str, name: str, user_name: str) -> None:
+    from .config import save
+
+    try:
+        cfg = load(path) if Path(path).exists() else load(None)
+        cfg.ai.name, cfg.ai.user_name = name, user_name
+        save(cfg, path)
+    except Exception as exc:
+        print(f"[pitchside] couldn't save the names: {exc}")
 
 
 def cmd_app(args) -> None:

@@ -117,3 +117,16 @@ def test_expand_box_stays_on_screen():
     assert left == 0.0 and top == 0.0 and w == pytest.approx(0.25) and h == pytest.approx(0.16)
     left, top, w, h = expand_box([0.95, 0.95, 0.05, 0.05], 3, 3)
     assert left + w <= 1.0 + 1e-9 and top + h <= 1.0 + 1e-9
+
+
+def test_old_settings_are_dropped_when_saving(tmp_path):
+    from pitchside.config import save
+
+    p = tmp_path / "config.toml"
+    p.write_text('[ai]\nproactive_video = true\nvoice = "Puck"\n[stream]\nnudge_every_seconds = 0.0\n')
+    cfg = load(p)  # old keys are ignored
+    assert cfg.ai.voice == "Puck" and cfg.stream.tips_every_seconds == 120
+    save(cfg, p)
+    text = p.read_text()
+    assert "proactive_video" not in text and "nudge_every_seconds" not in text
+    assert 'voice = "Puck"' in text and "tips_every_seconds = 120" in text

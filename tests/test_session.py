@@ -202,13 +202,19 @@ def test_policy_skips_unchanged_screens_and_respects_gap():
     assert policy.next_ambient_t == pytest.approx(210.0)
 
 
-def test_policy_nudges():
-    policy = FramePolicy(ambient_every=2.0, nudge_every=30.0)
+def test_policy_tips_wait_for_the_interval_and_a_quiet_moment():
+    policy = FramePolicy(ambient_every=2.0, tip_every=120.0)
+    policy.last_tip_t = 0.0
     policy.note_activity(0.0)
-    assert not policy.nudge_due(10.0, busy=False)
-    assert policy.nudge_due(31.0, busy=False)
-    assert not policy.nudge_due(31.0, busy=True)
-    assert not FramePolicy(2.0, 0.0).nudge_due(1e9, busy=False)
+    assert not policy.tip_due(60.0, busy=False)
+    assert policy.tip_due(121.0, busy=False)
+    assert not policy.tip_due(121.0, busy=True)  # it's talking
+    policy.note_activity(115.0)  # you just spoke
+    assert not policy.tip_due(121.0, busy=False)
+    assert policy.tip_due(131.0, busy=False)
+    policy.note_tip(131.0)
+    assert not policy.tip_due(200.0, busy=False)
+    assert not FramePolicy(2.0, 0.0).tip_due(1e9, busy=False)  # tips off
 
 
 def test_fatal_errors():
@@ -314,26 +320,72 @@ def test_404_handshake_stops_with_a_clear_message(cfg):
     assert "HTTP 404" in friendly_error(exc) and "live voice service" in friendly_error(exc)
 
 
-def test_speak_up_setting_never_sends_the_unsupported_proactivity_option(cfg):
-    """gemini-3.8-live closes the session with 1007 if proactive_video is sent."""
+def _setup_message(conf):
     from google.genai import _common, _live_converters as lc
     from google import genai
     from google.genai import live
 
-    cfg.ai.proactive_video = True
-    conf = build_connect_config(cfg, None)
-    assert conf.proactivity is None
-    assert "speak up on your own" in conf.system_instruction
-
     client = genai.Client(api_key="x", vertexai=False, http_options={"api_version": "v1beta"})
     model = asyncio.run(live._t_live_connect_config(client._api_client, conf))
-    setup = _common.convert_to_dict(
+    return _common.convert_to_dict(
         lc._LiveConnectParameters_to_mldev(
             api_client=client._api_client,
             from_object=types.LiveConnectParameters(model="models/gemini-3.8-live", config=model).model_dump(exclude_none=True),
         )
     )
-    assert "proactiv" not in str(setup).lower()
+
+
+def test_never_sends_the_unsupported_proactivity_option(cfg):
+    """gemini-3.8-live closes the session with 1007 if proactive_video is sent."""
+    conf = build_connect_config(cfg, None)
+    assert conf.proactivity is None
+    assert "proactiv" not in str(_setup_message(conf)).lower()
+
+
+def test_hype_coach_prompt(cfg):
+    from pitchside.session import build_prompt
+
+    p = build_prompt(cfg)  # defaults: hype, Xbox, French accent
+    assert "Always speak English, with a French accent" in p
+    assert "hype man" in p and "Let's go!" in p
+    assert "let's go get it" in p  # named as filler to avoid
+    assert "Threaded through pass RB + Y" in p and "Driven ground pass RB + A" in p
+    assert "Triangle" not in p
+    assert "[COACH CHECK]" in p and "say nothing at all" in p
+    cfg.ai.controller = "playstation"
+    cfg.ai.style = "calm"
+    cfg.ai.accent = ""
+    p = build_prompt(cfg)
+    assert "Threaded through pass R1 + Triangle" in p and "RB + Y" not in p
+    assert "calm, encouraging coach" in p and "Let's go!" not in p
+    assert "accent" not in p
+
+
+def test_speech_detection_settings_are_sent(cfg):
+    setup = str(_setup_message(build_connect_config(cfg, None)))
+    assert "START_SENSITIVITY_LOW" in setup and "300" in setup
+    assert "NO_INTERRUPTION" not in setup
+    cfg.audio.allow_interrupt = False
+    assert "NO_INTERRUPTION" in str(_setup_message(build_connect_config(cfg, None)))
+    cfg.audio.allow_interrupt = True
+    cfg.audio.mic_filter = "off"
+    assert build_connect_config(cfg, None).realtime_input_config is None
+
+
+def test_pause_review_only_on_pause(cfg):
+    from pitchside.session import PAUSE_CUE
+
+    cfg.stream.talk_on_pause = True
+
+    async def scenario():
+        buddy = LiveBuddy(cfg, filled_buffer(), FakeSpeaker(), asyncio.Queue(), say=lambda s: None)
+        session = FakeSession()
+        await buddy._handle_event(session, GameEvent(EventKind.RESUMED, time.monotonic()))
+        assert session.texts() == []  # no filler when you unpause
+        await buddy._handle_event(session, GameEvent(EventKind.PAUSED, time.monotonic()))
+        return session
+
+    assert asyncio.run(scenario()).texts() == [PAUSE_CUE]
 
 
 def test_unsupported_setting_error_is_explained():
@@ -341,3 +393,60 @@ def test_unsupported_setting_error_is_explained():
 
     msg = friendly_error(Exception("1007 None. Proactive video is not supported for this model."))
     assert "isn't supported by this model" in msg
+
+
+def test_names_in_prompt_and_tool_declared(cfg):
+    from pitchside.session import build_prompt
+
+    cfg.ai.name = "Pierre"
+    cfg.ai.user_name = "Boss"
+    p = build_prompt(cfg)
+    assert p.startswith("You are Pierre:") and "you answer to it" in p and "Call the user Boss." in p
+    setup = str(_setup_message(build_connect_config(cfg, None)))
+    assert "set_names" in setup and "assistant_name" in setup
+
+
+def test_renaming_by_voice_saves_and_answers_the_tool_call(cfg):
+    renamed = []
+
+    class ToolSession(FakeSession):
+        def __init__(self):
+            super().__init__()
+            self.tool_responses = []
+
+        async def send_tool_response(self, function_responses):
+            self.tool_responses.extend(function_responses)
+
+    call = types.LiveServerMessage(
+        tool_call=types.LiveServerToolCall(
+            function_calls=[types.FunctionCall(id="c1", name="set_names", args={"assistant_name": " Pierre! ", "user_name": "Boss"})]
+        )
+    )
+
+    async def scenario():
+        buddy = LiveBuddy(
+            cfg, FrameBuffer(), FakeSpeaker(), asyncio.Queue(), say=lambda s: None, on_names=lambda a, b: renamed.append((a, b))
+        )
+        session = ToolSession()
+        task = asyncio.create_task(buddy._receive(session))
+        await session.incoming.put(call)
+        await session.incoming.put(reply("Alright, Pierre it is, Boss."))
+        await asyncio.sleep(0.2)
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        return session
+
+    session = asyncio.run(scenario())
+    assert renamed == [("Pierre", "Boss")]
+    assert cfg.ai.name == "Pierre" and cfg.ai.user_name == "Boss"
+    resp = session.tool_responses[0]
+    assert resp.id == "c1" and resp.name == "set_names" and resp.response["saved"] is True
+
+
+def test_clean_name():
+    from pitchside.session import clean_name
+
+    assert clean_name("  Pierre!! ") == "Pierre"
+    assert clean_name(None) == ""
+    assert len(clean_name("x" * 100)) == 30

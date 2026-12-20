@@ -13,8 +13,16 @@ api_key = ""
 persona = ""
 # "default", "low", "medium" or "high". "low" is cheaper but reads the scoreboard worse.
 media_resolution = "default"
-# Encourage the AI to react to what it sees without being asked.
-proactive_video = false
+# What you call the AI (it answers to this name), and what it calls you.
+# You can also change both by voice: "call yourself Pierre", "call me Boss".
+name = "Pitchside"
+user_name = ""
+# "hype" = hype man who celebrates goals and gives tips; "calm" = calm coach.
+style = "hype"
+# Which buttons tips name: "xbox" or "playstation".
+controller = "xbox"
+# Accent for the AI's English, e.g. "French". Empty = no particular accent.
+accent = "French"
 
 [capture]
 # "auto" tries dxcam first (fast, best for games), then mss.
@@ -30,9 +38,10 @@ send_size = 768
 # Seconds between background screenshots sent to the AI (1.0 or more).
 # Lower = more aware of the match, but more expensive.
 ambient_every_seconds = 2.0
-# Every N seconds of quiet, invite the AI to say something short. 0 = off.
-nudge_every_seconds = 0
-# Say something when you pause or unpause the game.
+# Every N seconds the AI looks back over play and gives one tip, but only if it
+# has spotted a clear pattern. 0 = no tips unless you ask.
+tips_every_seconds = 120
+# Give a quick review when you pause the game.
 talk_on_pause = false
 
 [events]
@@ -61,3 +70,8 @@ input_device = ""
 output_device = ""
 # Turn on if you use speakers instead of headphones.
 mute_mic_while_ai_speaks = false
+# Filters out clicks, taps and background noise so only your voice gets through:
+# "strong", "normal" or "off".
+mic_filter = "strong"
+# Talking over the AI makes it stop and listen. false = it always finishes.
+allow_interrupt = true

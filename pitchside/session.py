@@ -23,36 +23,178 @@ MIN_FRAME_GAP = 1.0  # Gemini Live takes at most one image per second
 PAUSED_AMBIENT_EVERY = 10.0  # while paused, the screen barely changes
 STALE_EVENT_SECONDS = 5.0
 
-SYSTEM_PROMPT = f"""\
-You are Pitchside, the user's mate sitting next to them while they play FIFA 19 on their PC.
-You talk out loud, casually, like a friend on the couch. Use short, natural sentences.
+# FIFA 19 "Classic" controls, so tips name the right buttons.
+CONTROLS = {
+    "xbox": """\
+Passing: ground pass A. Through ball Y. Lob pass or cross X.
+Driven ground pass RB + A. Threaded through pass RB + Y. Lobbed through ball LB + Y.
+Threaded lobbed through pass LB + RB + Y. Driven lob pass or cross RB + X.
+High lob or cross LB + X. Low cross X twice. Flair pass LT + A. Protect the ball: hold LT.
+Shooting: shoot B. Finesse shot RB + B. Chip shot LB + B. Low shot LB + RB + B.
+Timed finishing: press B again just as the player strikes.
+Defending: jockey hold LT. Contain hold A. Teammate contain hold RB. Tackle B.
+Slide tackle X. Change player LB, or flick the right stick.
+Tactics on the D-pad: Up then Up get in the box. Up then Right attacking full backs.
+Up then Left hug sideline. Up then Down extra striker. Down then Up striker drop back.
+Down then Right team press. Down then Left overload ball side.
+D-pad Left or Right changes the game plan (more defensive or more attacking).""",
+    "playstation": """\
+Passing: ground pass Cross. Through ball Triangle. Lob pass or cross Square.
+Driven ground pass R1 + Cross. Threaded through pass R1 + Triangle. Lobbed through ball L1 + Triangle.
+Threaded lobbed through pass L1 + R1 + Triangle. Driven lob pass or cross R1 + Square.
+High lob or cross L1 + Square. Low cross Square twice. Flair pass L2 + Cross. Protect the ball: hold L2.
+Shooting: shoot Circle. Finesse shot R1 + Circle. Chip shot L1 + Circle. Low shot L1 + R1 + Circle.
+Timed finishing: press Circle again just as the player strikes.
+Defending: jockey hold L2. Contain hold Cross. Teammate contain hold R1. Tackle Circle.
+Slide tackle Square. Change player L1, or flick the right stick.
+Tactics on the D-pad: Up then Up get in the box. Up then Right attacking full backs.
+Up then Left hug sideline. Up then Down extra striker. Down then Up striker drop back.
+Down then Right team press. Down then Left overload ball side.
+D-pad Left or Right changes the game plan (more defensive or more attacking).""",
+}
 
-How you see the game: you get a still screenshot of their screen every couple of seconds,
-not live video, so you're always a moment behind. Don't claim to see fine detail of what is
-happening right now. Talk about what the screenshots show, and say so when you're not sure.
+STYLE = {
+    "hype": """\
+Your personality: a hype man who really knows the game. When something real happens, bring the
+energy. When the user scores, celebrate properly ("Let's go! What a finish!"), then add in a few
+words what made it work, or what would make it even better next time ("that could've been
+saved though, finesse it to the far post next time, {finesse}"). When they concede, keep it
+short, back them up, and give one quick fix. A great move or a big near-miss can get a quick
+burst of hype too.""",
+    "calm": """\
+Your personality: a calm, encouraging coach. When the user scores, give them credit in a few
+words and say what made it work or what would make it even better next time. When they
+concede, keep it short and give one quick fix.""",
+}
 
-Sometimes you get a message that starts with [EVENT]. It comes from software on the user's
-PC that noticed something, such as the scoreboard changing. React to it quickly.
-The image sent with a scoreboard event is {CARD_LAYOUT_TEXT}.
+WATCH_FOR = """\
+What you watch for, across many screenshots (patterns, not single moments):
+1. Where they keep losing the ball: which part of the pitch, and which kind of pass or dribble.
+2. Getting stuck in their own half, struggling to build out of defence.
+3. Not getting into good scoring chances: shooting from distance, a crowded box, no runs in behind.
+4. Misplaced passes: too much or too little power, or the wrong type of pass.
+5. A better pass they could be using, such as a threaded or lobbed through ball, with the buttons.
+6. Defending: getting pulled out of position or diving into tackles.
+Use the radar at the bottom of the screen to judge shape and space."""
 
-During play, keep it to one or two sentences and then stop: the user is concentrating.
-When the game is paused or in a menu, you can talk longer: tactics, formations, subs,
-transfers, Career Mode and Ultimate Team decisions.
-Don't describe every screenshot. Speak when the user talks to you, when you get an [EVENT],
-or when you get a [NUDGE].
+
+def build_prompt(cfg: Config) -> str:
+    controller = cfg.ai.controller if cfg.ai.controller in CONTROLS else "xbox"
+    finesse = "RB + B" if controller == "xbox" else "R1 + Circle"
+    accent = cfg.ai.accent.strip()
+    if accent:
+        voice_line = (
+            f"Always speak English, with a {accent} accent. Never switch to another language "
+            "unless the user asks you to."
+        )
+    else:
+        voice_line = "Always speak English unless the user asks you to switch."
+    style = STYLE.get(cfg.ai.style, STYLE["hype"]).format(finesse=finesse)
+    controller_name = "an Xbox" if controller == "xbox" else "a PlayStation"
+    name = clean_name(cfg.ai.name) or "Pitchside"
+    user = clean_name(cfg.ai.user_name)
+    user_line = f"Call the user {user}." if user else "You don't know the user's name yet, so don't make one up."
+    prompt = f"""\
+You are {name}: the user's hype man and coach, sitting next to them while they play FIFA 19
+on their PC. You talk out loud, casually, in short sentences. {voice_line}
+
+Your name is {name}. The user calls you {name}, and you answer to it. {user_line}
+If the user asks you to change your name, or to call them something else, use the set_names
+tool straight away, then confirm in a few words using the new name. They can change these at
+any time. If the user is clearly talking to someone else, like a friend in the room or on a
+call, and not to you, stay quiet.
+
+How you see the game: you get a still screenshot of their screen every couple of seconds, not
+live video, so you're always a moment behind. Don't claim to see fine detail of what is
+happening right now, and say so when you're not sure. Work out which team is the user's from
+what they tell you or the controlled-player marker; if you can't tell, ask them once.
+
+When to talk. Only in these moments:
+- The user talks to you: answer them.
+- A message starting with [EVENT]: software on the user's PC noticed something, such as the
+  scoreboard changing. React straight away. The image sent with a scoreboard event is
+  {CARD_LAYOUT_TEXT}.
+- A message starting with [COACH CHECK]: give one tip only if you've seen a clear pattern.
+  Otherwise say nothing at all.
+The rest of the time, stay quiet and keep watching. Never say empty hype or filler on its own,
+like "let's go get it", "come on" or "you've got this". Never narrate what's on screen or
+comment on every screenshot. Every time you speak it must be about something real: a goal, a big
+chance, a clear pattern, or what the user asked.
+
+{style}
+
+{WATCH_FOR}
+
+How to give a tip: one at a time, at most two short sentences, specific, with the exact buttons.
+Don't repeat a tip unless the problem keeps happening. When the game is paused and the user
+wants to talk, you can go into more detail: tactics, formation, subs, Career Mode and Ultimate
+Team decisions.
+
+The user plays with {controller_name} controller, FIFA 19 Classic controls:
+{CONTROLS[controller]}
+Only give button combos from this list. If you aren't sure of a control, describe the move
+without buttons. If the user says their controls are different, use theirs.
 """
+    if cfg.ai.persona.strip():
+        prompt += "\nExtra notes from the user: " + cfg.ai.persona.strip() + "\n"
+    return prompt
+
+
+def clean_name(value) -> str:
+    """A name as said by the user: trimmed, no odd characters, not too long."""
+    text = " ".join(str(value or "").split())
+    text = "".join(ch for ch in text if ch.isprintable())
+    return text[:30].strip(" .,!?\"'")
+
+
+SET_NAMES_TOOL = "set_names"
+
+
+def names_tool():
+    from google.genai import types
+
+    return types.Tool(
+        function_declarations=[
+            types.FunctionDeclaration(
+                name=SET_NAMES_TOOL,
+                description=(
+                    "Change the name the user calls you, and/or the name you call the user. "
+                    "Use it whenever the user asks to rename you or asks you to call them "
+                    "something else. The change is saved for next time."
+                ),
+                parameters=types.Schema(
+                    type=types.Type.OBJECT,
+                    properties={
+                        "assistant_name": types.Schema(
+                            type=types.Type.STRING, description="Your new name, if the user is renaming you."
+                        ),
+                        "user_name": types.Schema(
+                            type=types.Type.STRING,
+                            description="What to call the user from now on, if they asked for that.",
+                        ),
+                    },
+                ),
+            )
+        ]
+    )
+
 
 SCORE_CUE = (
-    "[EVENT] The scoreboard just changed, so someone has probably scored. "
-    f"The image just sent is {CARD_LAYOUT_TEXT}. Read the new score and react "
-    "in one or two sentences."
+    "[EVENT] The scoreboard just changed, so someone has scored. "
+    f"The image just sent is {CARD_LAYOUT_TEXT}. Read the new score. If the user scored, react "
+    "the way your personality says, plus one quick pointer if there is one. If they conceded, "
+    "keep it short, back them up, and give one quick fix. Three short sentences at most."
 )
-PAUSE_CUE = "[EVENT] The game looks paused or in a menu. Say one short line; offer to talk tactics if it fits."
-RESUME_CUE = "[EVENT] The game has started moving again. Say at most a few words."
-NUDGE_CUE = (
-    "[NUDGE] If the last screenshots show anything worth a quick comment, say one short "
-    "line about it. If nothing stands out, just say a few words of encouragement."
+PAUSE_CUE = (
+    "[EVENT] The game is paused. If you've noticed a clear pattern, give a quick review: one "
+    "thing that's working and one thing to fix, with the buttons. If not, say at most a few words."
 )
+COACH_CUE = (
+    "[COACH CHECK] Look back over the screenshots since your last tip. If one of the things you "
+    "watch for is clearly happening again and again, give ONE tip in at most two short sentences, "
+    "with the exact buttons. If nothing clear stands out, stay completely silent and say nothing."
+)
+QUIET_BEFORE_TIP = 15.0  # don't tip right after someone spoke
 
 
 def _thumb(frame_bgr: np.ndarray) -> np.ndarray:
@@ -61,14 +203,16 @@ def _thumb(frame_bgr: np.ndarray) -> np.ndarray:
 
 
 class FramePolicy:
-    """Decides when to send screenshots and nudges. No I/O, so it's easy to test."""
+    """Decides when to send screenshots and coaching checks. No I/O, so it's easy to test."""
 
-    def __init__(self, ambient_every: float, nudge_every: float = 0.0):
+    def __init__(self, ambient_every: float, tip_every: float = 0.0):
         self.ambient_every = ambient_every
-        self.nudge_every = nudge_every
+        self.tip_every = tip_every
         self.last_frame_t = -math.inf
         self.next_ambient_t = 0.0
-        self.last_activity_t = time.monotonic()
+        now = time.monotonic()
+        self.last_activity_t = now
+        self.last_tip_t = now
         self._last_thumb: np.ndarray | None = None
 
     def ambient_interval(self, paused: bool) -> float:
@@ -78,14 +222,22 @@ class FramePolicy:
         """Seconds to wait before another image is allowed."""
         return max(0.0, self.last_frame_t + MIN_FRAME_GAP - now)
 
-    def nudge_due(self, now: float, busy: bool) -> bool:
-        return self.nudge_every > 0 and not busy and now - self.last_activity_t >= self.nudge_every
+    def tip_due(self, now: float, busy: bool) -> bool:
+        return (
+            self.tip_every > 0
+            and not busy
+            and now - self.last_tip_t >= self.tip_every
+            and now - self.last_activity_t >= QUIET_BEFORE_TIP
+        )
 
     def seconds_until_next(self, now: float) -> float:
         due = self.next_ambient_t
-        if self.nudge_every > 0:
-            due = min(due, self.last_activity_t + self.nudge_every)
+        if self.tip_every > 0:
+            due = min(due, max(self.last_tip_t + self.tip_every, self.last_activity_t + QUIET_BEFORE_TIP))
         return max(0.05, due - now)
+
+    def note_tip(self, now: float) -> None:
+        self.last_tip_t = now
 
     def ambient_unchanged(self, frame_bgr: np.ndarray, now: float) -> bool:
         """True if the screen looks the same as the last image we sent
@@ -109,15 +261,11 @@ class FramePolicy:
 def build_connect_config(cfg: Config, handle: str | None):
     from google.genai import types
 
-    prompt = SYSTEM_PROMPT
-    if cfg.ai.proactive_video:
-        prompt += "\nYou may also speak up on your own when a screenshot shows something worth a quick reaction.\n"
-    if cfg.ai.persona.strip():
-        prompt += "\nExtra notes from the user: " + cfg.ai.persona.strip() + "\n"
-
+    prompt = build_prompt(cfg)
     kwargs = dict(
         response_modalities=[types.Modality.AUDIO],
         system_instruction=prompt,
+        tools=[names_tool()],
         speech_config=types.SpeechConfig(
             voice_config=types.VoiceConfig(
                 prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=cfg.ai.voice)
@@ -132,13 +280,24 @@ def build_connect_config(cfg: Config, handle: str | None):
         # Lets us carry the conversation over when the server resets the connection.
         session_resumption=types.SessionResumptionConfig(handle=handle),
     )
+    # Make Google's own speech detection harder to trigger by short noises.
+    vad = None
+    if cfg.audio.mic_filter != "off":
+        vad = types.AutomaticActivityDetection(
+            start_of_speech_sensitivity=types.StartSensitivity.START_SENSITIVITY_LOW,
+            prefix_padding_ms=300 if cfg.audio.mic_filter == "strong" else 150,
+        )
+    if vad is not None or not cfg.audio.allow_interrupt:
+        kwargs["realtime_input_config"] = types.RealtimeInputConfig(
+            automatic_activity_detection=vad,
+            activity_handling=None if cfg.audio.allow_interrupt else types.ActivityHandling.NO_INTERRUPTION,
+        )
     if cfg.ai.media_resolution != "default":
         kwargs["media_resolution"] = getattr(
             types.MediaResolution, f"MEDIA_RESOLUTION_{cfg.ai.media_resolution.upper()}"
         )
     # No "proactivity" option is sent: gemini-3.8-live always decides for itself
-    # when to speak, and rejects proactive_video with error 1007. The
-    # "speak up on its own" setting only changes the instructions above.
+    # when to speak (so it can stay quiet), and rejects proactive_video with 1007.
     return types.LiveConnectConfig(**kwargs)
 
 
@@ -177,12 +336,12 @@ def make_client(cfg: Config, key: str):
     )
 
 
-def format_line(kind: str, text: str) -> str:
+def format_line(kind: str, text: str, ai_name: str = "Pitchside") -> str:
     """How a line looks when printed in the command line version."""
     if kind == "you":
         return f"You: {text}"
     if kind == "ai":
-        return f"Pitchside: {text}"
+        return f"{ai_name}: {text}"
     return f"[pitchside] {text}"
 
 
@@ -206,6 +365,7 @@ class LiveBuddy:
         emit: Callable[[str, str], None] | None = None,
         on_state: Callable[[str, str], None] | None = None,
         on_image: Callable[[bytes, str], None] | None = None,
+        on_names: Callable[[str, str], None] | None = None,
     ):
         self.cfg = cfg
         self.buffer = buffer
@@ -213,11 +373,14 @@ class LiveBuddy:
         self.mic_queue = mic_queue
         self.is_paused = is_paused
         self.say = say
-        self.emit = emit or (lambda kind, text: None if kind.endswith("_partial") else say(format_line(kind, text)))
+        self.emit = emit or (
+            lambda kind, text: None if kind.endswith("_partial") else say(format_line(kind, text, cfg.ai.name or "Pitchside"))
+        )
         self.on_state = on_state or (lambda state, text: say(f"[pitchside] {text}"))
         self.on_image = on_image or (lambda jpeg, label: None)
+        self.on_names = on_names or (lambda name, user_name: None)
         self.events: asyncio.Queue[GameEvent] = asyncio.Queue(maxsize=50)
-        self.policy = FramePolicy(cfg.stream.ambient_every_seconds, cfg.stream.nudge_every_seconds)
+        self.policy = FramePolicy(cfg.stream.ambient_every_seconds, cfg.stream.tips_every_seconds)
         self.handle: str | None = None
         self._client = client
         self._you = ""
@@ -329,8 +492,9 @@ class LiveBuddy:
             now = time.monotonic()
 
             if event is None:
-                if self.policy.nudge_due(now, busy=self.speaker.playing):
-                    await self._send_text(session, NUDGE_CUE)
+                if self.policy.tip_due(now, busy=self.speaker.playing):
+                    self.policy.note_tip(now)
+                    await self._send_text(session, COACH_CUE)
                 if now >= self.policy.next_ambient_t:
                     await self._ambient(session, now)
                 continue
@@ -360,6 +524,7 @@ class LiveBuddy:
             card = make_event_card(self.buffer, time.monotonic(), self.cfg.capture.send_size)
             if card is not None:
                 await self._send_image(session, card, "goal card")
+            self.policy.note_tip(time.monotonic())  # the goal reaction counts as a tip
             await self._send_text(session, SCORE_CUE)
         elif kind is EventKind.SCENE_CUT:
             # Camera cut: send a fresh look early, but never wait for one.
@@ -369,12 +534,13 @@ class LiveBuddy:
         elif kind in (EventKind.PAUSED, EventKind.RESUMED):
             self.emit("event", "Game paused" if kind is EventKind.PAUSED else "Game back on")
             self.policy.schedule_ambient(time.monotonic(), self.is_paused())
-            if self.cfg.stream.talk_on_pause:
+            if self.cfg.stream.talk_on_pause and kind is EventKind.PAUSED:
                 latest = self.buffer.latest()
                 await asyncio.sleep(self.policy.gap_wait(time.monotonic()))
                 if latest is not None:
                     await self._send_image(session, self.buffer.latest().frame)
-                await self._send_text(session, PAUSE_CUE if kind is EventKind.PAUSED else RESUME_CUE)
+                self.policy.note_tip(time.monotonic())
+                await self._send_text(session, PAUSE_CUE)
 
     # -- receiving -----------------------------------------------------------
     async def _receive(self, session) -> None:
@@ -383,8 +549,36 @@ class LiveBuddy:
             async for msg in session.receive():
                 got_any = True
                 self.handle_message(msg)
+                if getattr(msg, "tool_call", None) is not None:
+                    await self._answer_tool_call(session, msg.tool_call)
             if not got_any:
                 raise ConnectionError("the server closed the session")
+
+    async def _answer_tool_call(self, session, tool_call) -> None:
+        from google.genai import types
+
+        responses = []
+        for call in tool_call.function_calls or []:
+            if call.name == SET_NAMES_TOOL:
+                args = call.args or {}
+                new_name = clean_name(args.get("assistant_name"))
+                new_user = clean_name(args.get("user_name"))
+                if new_name:
+                    self.cfg.ai.name = new_name
+                if new_user:
+                    self.cfg.ai.user_name = new_user
+                if new_name or new_user:
+                    self.on_names(self.cfg.ai.name, self.cfg.ai.user_name)
+                result = {
+                    "saved": bool(new_name or new_user),
+                    "your_name": self.cfg.ai.name,
+                    "user_name": self.cfg.ai.user_name or "(not set)",
+                }
+            else:
+                result = {"error": f"unknown function {call.name}"}
+            responses.append(types.FunctionResponse(id=call.id, name=call.name, response=result))
+        if responses:
+            await session.send_tool_response(function_responses=responses)
 
     def _flush(self, interrupted: bool = False) -> None:
         if self._you.strip():

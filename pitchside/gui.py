@@ -31,7 +31,21 @@ ASSETS = Path(__file__).resolve().parent / "assets"
 PREVIEW_W, PREVIEW_H = 448, 252
 GEMINI_KEY_URL = "https://aistudio.google.com/apikey"
 VOICES = ["Kore", "Puck", "Charon", "Fenrir", "Aoede", "Leda", "Orus", "Zephyr"]
-CHIME_CHOICES = {"Off": 0, "Every 30 seconds": 30, "Every minute": 60, "Every 2 minutes": 120}
+TIP_CHOICES = {
+    "Off: only goals and when I ask": 0,
+    "At most every minute": 60,
+    "At most every 2 minutes": 120,
+    "At most every 3 minutes": 180,
+    "At most every 5 minutes": 300,
+}
+STYLE_CHOICES = {"Hype man who knows the game": "hype", "Calm coach": "calm"}
+CONTROLLER_CHOICES = {"Xbox (A, B, X, Y, RB...)": "xbox", "PlayStation (Cross, Circle, R1...)": "playstation"}
+ACCENTS = ["French", "No particular accent", "British", "Nigerian", "American", "Spanish", "Italian", "Brazilian"]
+FILTER_CHOICES = {
+    "Strong: only clear speech (recommended)": "strong",
+    "Normal": "normal",
+    "Off: send everything the mic hears": "off",
+}
 DETAIL_CHOICES = {"Normal": "default", "Low (cheaper)": "low", "Medium": "medium", "High": "high"}
 DEFAULT_DEVICE = "Windows default"
 
@@ -114,6 +128,7 @@ class PitchsideApp(ctk.CTk):
         self._build_conversation()
         self._set_status("stopped", "Press Start, then talk to Pitchside while you play.")
         self._refresh_hints()
+        self._refresh_names()
         self.after(50, self._poll)
         self.after(1000, self._tick)
 
@@ -132,6 +147,8 @@ class PitchsideApp(ctk.CTk):
         save(cfg, self.config_path)
         self.cfg = cfg
         self._refresh_hints()
+        if hasattr(self, "subtitle"):
+            self._refresh_names()
 
     # -- layout ----------------------------------------------------------------
     def _build_header(self) -> None:
@@ -144,9 +161,8 @@ class PitchsideApp(ctk.CTk):
         except Exception:
             pass
         ctk.CTkLabel(head, text="Pitchside", font=_font(24, "bold"), anchor="w").grid(row=0, column=1, sticky="w")
-        ctk.CTkLabel(
-            head, text="Your FIFA 19 voice buddy", font=_font(13), text_color=COLORS["info"], anchor="w"
-        ).grid(row=1, column=1, sticky="w")
+        self.subtitle = ctk.CTkLabel(head, text="", font=_font(13), text_color=COLORS["info"], anchor="w")
+        self.subtitle.grid(row=1, column=1, sticky="w")
         self.status_pill = ctk.CTkLabel(head, text="", corner_radius=12, height=28, font=_font(13, "bold"), padx=14)
         self.status_pill.grid(row=0, column=2, rowspan=2, padx=10)
         self.settings_btn = ctk.CTkButton(
@@ -216,10 +232,12 @@ class PitchsideApp(ctk.CTk):
         meters.grid(row=4, column=0, sticky="ew", padx=16, pady=(4, 0))
         meters.grid_columnconfigure(1, weight=1)
         ctk.CTkLabel(meters, text="Your mic", width=90, anchor="w").grid(row=0, column=0, sticky="w")
+        # the bar turns green while your voice is getting through the mic filter
         self.mic_bar = ctk.CTkProgressBar(meters, height=12)
         self.mic_bar.set(0)
         self.mic_bar.grid(row=0, column=1, sticky="ew", pady=6)
-        ctk.CTkLabel(meters, text="Pitchside", width=90, anchor="w").grid(row=1, column=0, sticky="w")
+        self.talk_name = ctk.CTkLabel(meters, text="Pitchside", width=90, anchor="w")
+        self.talk_name.grid(row=1, column=0, sticky="w")
         self.talk_label = ctk.CTkLabel(meters, text="quiet", text_color=COLORS["info"], anchor="w")
         self.talk_label.grid(row=1, column=1, sticky="w")
 
@@ -271,7 +289,7 @@ class PitchsideApp(ctk.CTk):
             tb.insert("end", "You  ", "you")
             tb.insert("end", text + "\n\n")
         elif kind == "ai":
-            tb.insert("end", "Pitchside  ", "ai")
+            tb.insert("end", f"{self.ai_name}  ", "ai")
             tb.insert("end", text + "\n\n")
         else:
             tb.insert("end", text + "\n\n", kind if kind in COLORS else "info")
@@ -384,6 +402,10 @@ class PitchsideApp(ctk.CTk):
                     log.exception("handling %s", kind)
             if self.engine is not None:
                 self.mic_bar.set(engine.mic_level())
+                hearing = engine.hearing_speech()
+                if hearing != getattr(self, "_mic_hearing", None):
+                    self._mic_hearing = hearing
+                    self.mic_bar.configure(progress_color=COLORS["ai"] if hearing else "#6b7280")
                 if engine.ai_speaking():
                     self.talk_label.configure(text="talking", text_color=COLORS["ai"])
                 else:
@@ -420,13 +442,15 @@ class PitchsideApp(ctk.CTk):
             if a == "you_partial":
                 self.live_label.configure(text=f"You: {b}", text_color=COLORS["you"])
             elif a == "ai_partial":
-                self.live_label.configure(text=f"Pitchside: {b}", text_color=COLORS["ai"])
+                self.live_label.configure(text=f"{self.ai_name}: {b}", text_color=COLORS["ai"])
             else:
                 if a in ("you", "ai"):
                     self.live_label.configure(text="")
                 self._add_line(a, b)
         elif kind == "image":
             self._show_preview(a, b)
+        elif kind == "names":
+            self._names_changed(a, b)
         elif kind == "capture":
             self._add_line("info", f"Watching your screen (capture method: {a}).")
         elif kind == "metrics":
@@ -440,6 +464,35 @@ class PitchsideApp(ctk.CTk):
                     + ("\nGame looks paused" if m.paused else "")
                 )
             )
+
+    @property
+    def ai_name(self) -> str:
+        return self.cfg.ai.name or "Pitchside"
+
+    def _refresh_names(self) -> None:
+        name = self.ai_name
+        sub = "Your FIFA 19 voice buddy"
+        if name != "Pitchside":
+            sub = f"{name}, your FIFA 19 hype man"
+        if self.cfg.ai.user_name:
+            sub += f"  ·  calls you {self.cfg.ai.user_name}"
+        self.subtitle.configure(text=sub)
+        self.talk_name.configure(text=name if len(name) <= 12 else name[:11] + "…")
+
+    def _names_changed(self, name: str, user_name: str) -> None:
+        """You renamed the AI (or yourself) by voice: save it for next time."""
+        try:
+            cfg = self._load_config()
+            cfg.ai.name, cfg.ai.user_name = name, user_name
+            self.save_config(cfg)
+        except (ConfigError, OSError) as exc:
+            self._add_line("error", f"Couldn't save the new names: {exc}")
+            return
+        self._refresh_names()
+        line = f"Saved: it's called {name}"
+        if user_name:
+            line += f", and it calls you {user_name}"
+        self._add_line("info", line + ". Change them any time by asking, or in Settings.")
 
     def _show_preview(self, jpeg: bytes, label: str) -> None:
         img = Image.open(io.BytesIO(jpeg)).convert("RGB")
@@ -510,7 +563,7 @@ class _Dialog(ctk.CTkToplevel):
 
 class SettingsWindow(_Dialog):
     def __init__(self, app: PitchsideApp, focus_key: bool = False):
-        super().__init__(app, "Pitchside settings", "620x600")
+        super().__init__(app, "Pitchside settings", "660x720")
         self.resizable(False, False)
         cfg = app._load_config()
         self.cfg = cfg
@@ -520,9 +573,10 @@ class SettingsWindow(_Dialog):
         tabs = ctk.CTkTabview(self)
         tabs.grid(row=0, column=0, sticky="nsew", padx=16, pady=(8, 0))
         general = tabs.add("General")
+        coaching = tabs.add("Coaching")
         game = tabs.add("Game")
         audio = tabs.add("Audio")
-        for tab in (general, game, audio):
+        for tab in (general, coaching, game, audio):
             tab.grid_columnconfigure(1, weight=1)
 
         # General
@@ -547,11 +601,43 @@ class SettingsWindow(_Dialog):
             side="left", padx=10
         )
         r += 1
+        ctk.CTkLabel(general, text="Its name (it answers to this)", font=_font(13, "bold")).grid(
+            row=r, column=0, sticky="w", pady=(18, 2)
+        )
+        ctk.CTkLabel(general, text="What it calls you", font=_font(13, "bold")).grid(
+            row=r, column=1, columnspan=2, sticky="w", pady=(18, 2), padx=(16, 0)
+        )
+        r += 1
+        self.ai_name = ctk.CTkEntry(general, placeholder_text="Pitchside")
+        self.ai_name.insert(0, cfg.ai.name)
+        self.ai_name.grid(row=r, column=0, sticky="ew")
+        self.user_name = ctk.CTkEntry(general, placeholder_text="Your name or nickname", width=220)
+        if cfg.ai.user_name:
+            self.user_name.insert(0, cfg.ai.user_name)
+        self.user_name.grid(row=r, column=1, columnspan=2, sticky="w", padx=(16, 0))
+        r += 1
+        ctk.CTkLabel(
+            general,
+            text='You can also change these by voice: "call yourself Pierre", "call me Boss".',
+            font=_font(11),
+            text_color=COLORS["info"],
+        ).grid(row=r, column=0, columnspan=3, sticky="w")
+        r += 1
         ctk.CTkLabel(general, text="Voice", font=_font(13, "bold")).grid(row=r, column=0, sticky="w", pady=(18, 2))
+        ctk.CTkLabel(general, text="Accent (it always speaks English)", font=_font(13, "bold")).grid(
+            row=r, column=1, columnspan=2, sticky="w", pady=(18, 2), padx=(16, 0)
+        )
         r += 1
         self.voice = ctk.CTkComboBox(general, values=VOICES)
         self.voice.set(cfg.ai.voice)
         self.voice.grid(row=r, column=0, sticky="w")
+        self.accent = ctk.CTkComboBox(general, values=ACCENTS, width=220)
+        self.accent.set(cfg.ai.accent or "No particular accent")
+        self.accent.grid(row=r, column=1, columnspan=2, sticky="w", padx=(16, 0))
+        r += 1
+        ctk.CTkLabel(
+            general, text="Pick one or type your own, like \"Parisian\".", font=_font(11), text_color=COLORS["info"]
+        ).grid(row=r, column=1, columnspan=2, sticky="w", padx=(16, 0))
         r += 1
         ctk.CTkLabel(general, text="Tell Pitchside about you (optional)", font=_font(13, "bold")).grid(
             row=r, column=0, columnspan=3, sticky="w", pady=(18, 2)
@@ -574,6 +660,51 @@ class SettingsWindow(_Dialog):
         self.model.insert(0, cfg.ai.model)
         self.model.grid(row=r, column=0, columnspan=2, sticky="ew")
 
+        # Coaching
+        r = 0
+        ctk.CTkLabel(coaching, text="Personality", font=_font(13, "bold")).grid(row=r, column=0, sticky="w", pady=(10, 2))
+        self.style = ctk.CTkOptionMenu(coaching, values=list(STYLE_CHOICES), width=280)
+        self.style.set(next((k for k, v in STYLE_CHOICES.items() if v == cfg.ai.style), list(STYLE_CHOICES)[0]))
+        self.style.grid(row=r, column=1, sticky="e", pady=(10, 2))
+        r += 1
+        ctk.CTkLabel(
+            coaching,
+            text="Celebrates your goals, backs you up when you concede, and only talks when it has\n"
+            "something real to say. No random filler.",
+            font=_font(11),
+            text_color=COLORS["info"],
+            justify="left",
+        ).grid(row=r, column=0, columnspan=2, sticky="w")
+        r += 1
+        ctk.CTkLabel(coaching, text="Your controller", font=_font(13, "bold")).grid(row=r, column=0, sticky="w", pady=(18, 2))
+        self.controller = ctk.CTkOptionMenu(coaching, values=list(CONTROLLER_CHOICES), width=280)
+        self.controller.set(next((k for k, v in CONTROLLER_CHOICES.items() if v == cfg.ai.controller), list(CONTROLLER_CHOICES)[0]))
+        self.controller.grid(row=r, column=1, sticky="e", pady=(18, 2))
+        r += 1
+        ctk.CTkLabel(
+            coaching, text="Tips name the buttons for this controller (FIFA 19 Classic controls).", font=_font(11), text_color=COLORS["info"]
+        ).grid(row=r, column=0, columnspan=2, sticky="w")
+        r += 1
+        ctk.CTkLabel(coaching, text="Coaching tips during play", font=_font(13, "bold")).grid(row=r, column=0, sticky="w", pady=(18, 2))
+        self.tips = ctk.CTkOptionMenu(coaching, values=list(TIP_CHOICES), width=280)
+        tips = cfg.stream.tips_every_seconds
+        self.tips.set(next((k for k, v in TIP_CHOICES.items() if v == tips), f"At most every {tips:g} seconds"))
+        self.tips.grid(row=r, column=1, sticky="e", pady=(18, 2))
+        r += 1
+        ctk.CTkLabel(
+            coaching,
+            text="A tip only comes if it has spotted a clear pattern: where you keep losing the ball,\n"
+            "getting stuck at the back, few good chances, misplaced passes, or a better pass to use.",
+            font=_font(11),
+            text_color=COLORS["info"],
+            justify="left",
+        ).grid(row=r, column=0, columnspan=2, sticky="w")
+        r += 1
+        self.talk_pause = ctk.CTkSwitch(coaching, text="Give me a quick review when I pause")
+        if cfg.stream.talk_on_pause:
+            self.talk_pause.select()
+        self.talk_pause.grid(row=r, column=0, columnspan=2, sticky="w", pady=(18, 2))
+
         # Game
         r = 0
         ctk.CTkLabel(game, text="Send a screenshot every", font=_font(13, "bold")).grid(row=r, column=0, sticky="w", pady=(10, 2))
@@ -593,22 +724,6 @@ class SettingsWindow(_Dialog):
         self.detail = ctk.CTkOptionMenu(game, values=list(DETAIL_CHOICES))
         self.detail.set(next((k for k, v in DETAIL_CHOICES.items() if v == cfg.ai.media_resolution), "Normal"))
         self.detail.grid(row=r, column=1, sticky="e", pady=(18, 2))
-        r += 1
-        ctk.CTkLabel(game, text="Chime in on its own", font=_font(13, "bold")).grid(row=r, column=0, sticky="w", pady=(14, 2))
-        self.chime = ctk.CTkOptionMenu(game, values=list(CHIME_CHOICES))
-        nudge = cfg.stream.nudge_every_seconds
-        self.chime.set(next((k for k, v in CHIME_CHOICES.items() if v == nudge), "Off" if not nudge else f"Every {nudge:g} seconds"))
-        self.chime.grid(row=r, column=1, sticky="e", pady=(14, 2))
-        r += 1
-        self.talk_pause = ctk.CTkSwitch(game, text="Say something when I pause or unpause")
-        if cfg.stream.talk_on_pause:
-            self.talk_pause.select()
-        self.talk_pause.grid(row=r, column=0, columnspan=2, sticky="w", pady=(14, 2))
-        r += 1
-        self.proactive = ctk.CTkSwitch(game, text="React to what it sees without being asked")
-        if cfg.ai.proactive_video:
-            self.proactive.select()
-        self.proactive.grid(row=r, column=0, columnspan=2, sticky="w", pady=(10, 2))
         r += 1
         ctk.CTkLabel(game, text="Monitor FIFA is on", font=_font(13, "bold")).grid(row=r, column=0, sticky="w", pady=(18, 2))
         monitors = ["Main monitor", "Monitor 2", "Monitor 3", "Monitor 4"]
@@ -633,6 +748,23 @@ class SettingsWindow(_Dialog):
         self.spk = ctk.CTkOptionMenu(audio, values=outs, dynamic_resizing=False, width=520)
         self.spk.set(cfg.audio.output_device or DEFAULT_DEVICE)
         self.spk.grid(row=r, column=0, columnspan=2, sticky="w")
+        r += 1
+        ctk.CTkLabel(audio, text="Mic filter", font=_font(13, "bold")).grid(row=r, column=0, sticky="w", pady=(18, 2))
+        self.filter = ctk.CTkOptionMenu(audio, values=list(FILTER_CHOICES), width=300)
+        self.filter.set(next((k for k, v in FILTER_CHOICES.items() if v == cfg.audio.mic_filter), list(FILTER_CHOICES)[0]))
+        self.filter.grid(row=r, column=1, sticky="e", pady=(18, 2))
+        r += 1
+        ctk.CTkLabel(
+            audio,
+            text="Stops controller clicks and background noise from making Pitchside stop talking.",
+            font=_font(11),
+            text_color=COLORS["info"],
+        ).grid(row=r, column=0, columnspan=2, sticky="w")
+        r += 1
+        self.interrupt = ctk.CTkSwitch(audio, text="Talking over Pitchside makes it stop and listen")
+        if cfg.audio.allow_interrupt:
+            self.interrupt.select()
+        self.interrupt.grid(row=r, column=0, columnspan=2, sticky="w", pady=(14, 2))
         r += 1
         self.mute = ctk.CTkSwitch(audio, text="I'm using speakers: mute my mic while Pitchside talks")
         if cfg.audio.mute_mic_while_ai_speaks:
@@ -671,17 +803,25 @@ class SettingsWindow(_Dialog):
 
     def _save(self) -> None:
         cfg = self.cfg
+        from .session import clean_name
+
         cfg.ai.api_key = self.key_entry.get().strip()
+        cfg.ai.name = clean_name(self.ai_name.get()) or "Pitchside"
+        cfg.ai.user_name = clean_name(self.user_name.get())
         cfg.ai.voice = self.voice.get().strip() or "Kore"
         cfg.ai.persona = self.persona.get("1.0", "end").strip()
         cfg.ai.model = self.model.get().strip() or Config().ai.model
         cfg.ai.media_resolution = DETAIL_CHOICES.get(self.detail.get(), "default")
-        cfg.ai.proactive_video = bool(self.proactive.get())
+        accent = self.accent.get().strip()
+        cfg.ai.accent = "" if accent.lower() in ("", "no particular accent", "none") else accent
+        cfg.ai.style = STYLE_CHOICES.get(self.style.get(), "hype")
+        cfg.ai.controller = CONTROLLER_CHOICES.get(self.controller.get(), "xbox")
         cfg.stream.ambient_every_seconds = round(float(self.interval.get()) * 2) / 2
-        chime = self.chime.get()
-        if chime in CHIME_CHOICES:
-            cfg.stream.nudge_every_seconds = float(CHIME_CHOICES[chime])
+        if self.tips.get() in TIP_CHOICES:
+            cfg.stream.tips_every_seconds = float(TIP_CHOICES[self.tips.get()])
         cfg.stream.talk_on_pause = bool(self.talk_pause.get())
+        cfg.audio.mic_filter = FILTER_CHOICES.get(self.filter.get(), "strong")
+        cfg.audio.allow_interrupt = bool(self.interrupt.get())
         cfg.capture.monitor = ["Main monitor", "Monitor 2", "Monitor 3", "Monitor 4"].index(self.monitor.get())
         cfg.audio.input_device = "" if self.mic.get() == DEFAULT_DEVICE else self.mic.get()
         cfg.audio.output_device = "" if self.spk.get() == DEFAULT_DEVICE else self.spk.get()

@@ -75,9 +75,26 @@ Open **Pitchside** from your Desktop or Start menu.
    last image the AI was sent, and the mic meter shows Pitchside can hear you. Press **Stop** when
    you're done.
 
-**Settings** has your API key, the voice, a box to tell Pitchside about you ("I support Arsenal,
-be cheeky"), how often to send screenshots, whether it chimes in on its own, which monitor FIFA
-is on, and your microphone and speakers.
+**What it talks about.** Pitchside is a hype man who knows the game. When you score it celebrates,
+and adds a quick pointer if there is one ("that could've been saved though, finesse it to the far
+post next time, RB + B"). When you concede, it backs you up and gives one fix. Otherwise it stays
+quiet and watches. At most every couple of minutes it gives one tip, but only if it has spotted a
+clear pattern: where you keep losing the ball, getting stuck in your own half, not getting good
+chances, misplaced passes, or a better pass to use, with the exact buttons for your controller.
+
+**Names.** Give it a name in Settings and it answers to it, and tell it what to call you. You can
+also change both mid-game just by saying so: "call yourself Pierre", "call me Boss". It saves the
+change for next time.
+
+**Settings** has four tabs:
+- **General:** your API key, its name and what it calls you, the voice, the accent (French by
+  default; it always speaks English), and a box to tell it about you ("I support Arsenal").
+- **Coaching:** hype man or calm coach, your controller (Xbox or PlayStation button names), how
+  often it may give tips, and a quick review when you pause.
+- **Game:** how often it takes screenshots, image detail, and which monitor FIFA is on.
+- **Audio:** microphone and speakers, the **mic filter** (on Strong, controller clicks and
+  background noise don't reach the AI, so it doesn't stop mid-sentence), and whether talking
+  over it makes it stop.
 
 Your settings are saved in `config.toml` in the Pitchside folder. It's in `.gitignore`, so your
 API key is never committed. If something goes wrong, `pitchside.log` in the same folder says what.
@@ -118,14 +135,20 @@ The app's **Settings** window covers the common ones. Everything is also in `con
 
 | Setting | Default | What it does |
 | --- | --- | --- |
+| `[ai] name` / `user_name` | `Pitchside` / empty | Its name (it answers to it) and what it calls you |
+| `[ai] style` | `hype` | `hype` = hype man who knows the game, `calm` = calm coach |
+| `[ai] controller` | `xbox` | `xbox` or `playstation`: which button names tips use |
+| `[ai] accent` | `French` | Accent for its English. Empty = no particular accent |
 | `[ai] persona` | empty | Anything your buddy should know: "I support Arsenal. Be cheeky." |
 | `[ai] voice` | `Kore` | Gemini voice name |
 | `[ai] media_resolution` | `default` | `low` is cheaper but reads the scoreboard worse |
 | `[stream] ambient_every_seconds` | `2.0` | Seconds between background screenshots (1.0 minimum). Lower = more aware, more expensive |
-| `[stream] nudge_every_seconds` | `0` (off) | After this many quiet seconds, invite the AI to say something |
-| `[stream] talk_on_pause` | `false` | Say something when you pause or unpause |
+| `[stream] tips_every_seconds` | `120` | At most one tip this often, only if it spots a clear pattern. 0 = off |
+| `[stream] talk_on_pause` | `false` | Quick review when you pause |
 | `[events] score_box` | a guess | Where the score is. Set it with `calibrate` |
 | `[audio] input_device` / `output_device` | Windows default | Device number or part of its name |
+| `[audio] mic_filter` | `strong` | `strong`, `normal` or `off`: keeps clicks and background noise away from the AI |
+| `[audio] allow_interrupt` | `true` | Talking over it makes it stop and listen |
 
 ## Troubleshooting
 
@@ -140,6 +163,9 @@ The app's **Settings** window covers the common ones. Everything is also in `con
   If it still happens, check the model name in Settings (it should be `gemini-3.8-live`).
 - **"Google refused the connection (HTTP 400/401/403)":** your API key is wrong or turned off.
   Make a new one in Google AI Studio and paste it in Settings.
+- **It stops talking when you press buttons or there's background noise:** set the mic filter
+  to Strong in Settings > Audio. If you still can't get a word in, try Normal.
+- **It talks too much or too little:** change "Coaching tips during play" in Settings > Coaching.
 - **The AI hears itself or the game:** use headphones, or turn on `mute_mic_while_ai_speaks`.
 - **Wrong mic or speakers:** `python -m pitchside devices`, then set `[audio]` in `config.toml`.
 - **The app closes or does nothing:** look in `pitchside.log` in the Pitchside folder.

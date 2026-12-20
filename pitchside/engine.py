@@ -8,6 +8,7 @@ engine.stop(). Messages are tuples:
     ("line", kind, text)      kind: you, ai, you_partial, ai_partial, event, info, error
     ("image", jpeg, label)    what the AI was just shown (or, when testing, the screen)
     ("capture", backend, None)
+    ("names", ai_name, user_name)   you renamed the AI or yourself by voice
     ("metrics", Metrics, None) only when testing detection
 """
 
@@ -77,10 +78,15 @@ def draw_score_box(frame_bgr, box):
 
 
 def default_audio(cfg: Config, loop):
-    from .audio import Microphone, Speaker
+    from .audio import Microphone, Speaker, SpeechGate
 
     speaker = Speaker(cfg.audio.output_device)
-    mic = Microphone(loop, cfg.audio.input_device, muted=lambda: cfg.audio.mute_mic_while_ai_speaks and speaker.playing)
+    mic = Microphone(
+        loop,
+        cfg.audio.input_device,
+        muted=lambda: cfg.audio.mute_mic_while_ai_speaks and speaker.playing,
+        gate=SpeechGate(cfg.audio.mic_filter),
+    )
     return mic, speaker
 
 
@@ -132,6 +138,9 @@ class Engine:
 
     def mic_level(self) -> float:
         return float(getattr(self.mic, "level", 0.0) or 0.0)
+
+    def hearing_speech(self) -> bool:
+        return bool(getattr(self.mic, "hearing_speech", True))
 
     def ai_speaking(self) -> bool:
         return bool(self.speaker is not None and self.speaker.playing)
@@ -238,6 +247,7 @@ class Engine:
             emit=lambda kind, text: self._post("line", kind, text),
             on_state=lambda state, text: self._post("status", state, text),
             on_image=lambda jpeg, label: self._post("image", jpeg, label),
+            on_names=lambda name, user_name: self._post("names", name, user_name),
         )
         buddy.client()  # fails here if there's no API key
         sink["event"] = buddy.push_event
