@@ -1,0 +1,13 @@
+# your own settings (may contain your API key)
+config.toml
+.env
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+.pytest_cache/
+
+# saved goal images from `watch --save-cards`
+cards/

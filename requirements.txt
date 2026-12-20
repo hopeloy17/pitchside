@@ -1,0 +1,7 @@
+google-genai>=3.12,<4
+numpy>=1.26
+opencv-python>=4.9
+mss>=9.0
+dxcam>=0.3.0; sys_platform == "win32"
+sounddevice>=0.4.6
+tomli>=2.0; python_version < "3.11"

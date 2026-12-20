@@ -1,0 +1,61 @@
+# pitchside settings. Copy this file to config.toml and change what you like.
+# Every setting is optional; delete a line to use the default.
+
+[ai]
+model = "gemini-3.8-live"
+voice = "Kore"
+# Better: leave this empty and set the GEMINI_API_KEY environment variable.
+# config.toml is in .gitignore so it won't be committed, but be careful anyway.
+api_key = ""
+# Anything you want your buddy to know, e.g. "I support Arsenal. Be a bit cheeky."
+persona = ""
+# "default", "low", "medium" or "high". "low" is cheaper but reads the scoreboard worse.
+media_resolution = "default"
+# Experimental: let the AI speak up on its own when it sees something.
+proactive_video = false
+
+[capture]
+# "auto" tries dxcam first (fast, best for games), then mss.
+backend = "auto"
+# 0 = main monitor, 1 = second monitor.
+monitor = 0
+# Local goal/pause checks per second. This runs on your PC and costs nothing.
+detect_fps = 15
+# Longest side of images sent to the AI.
+send_size = 768
+
+[stream]
+# Seconds between background screenshots sent to the AI (1.0 or more).
+# Lower = more aware of the match, but more expensive.
+ambient_every_seconds = 2.0
+# Every N seconds of quiet, invite the AI to say something short. 0 = off.
+nudge_every_seconds = 0
+# Say something when you pause or unpause the game.
+talk_on_pause = false
+
+[events]
+# Where the score is: [left, top, width, height] as fractions of the screen.
+# Set this with:  python -m pitchside calibrate
+score_box = [0.105, 0.045, 0.045, 0.035]
+# Run `python -m pitchside watch --debug` to see these numbers live and tune them.
+# % of the score box that must change to count as a new score.
+score_change_threshold = 3.0
+# % change between checks below which the score box counts as still.
+# Raise it if your scoreboard is see-through and the pitch shows behind it.
+score_still_threshold = 1.0
+# Seconds the new score must stay still (filters out replays).
+score_stable_seconds = 1.0
+# Whole-screen change (0-255) that counts as a camera cut.
+scene_cut_threshold = 30
+# Seconds of frozen screen that count as paused, and how still "frozen" is (0-255).
+pause_seconds = 2.5
+pause_threshold = 1.0
+cooldown_seconds = 8
+
+[audio]
+# Device number or part of its name. Run `python -m pitchside devices` to list them.
+# Empty = Windows default.
+input_device = ""
+output_device = ""
+# Turn on if you use speakers instead of headphones.
+mute_mic_while_ai_speaks = false

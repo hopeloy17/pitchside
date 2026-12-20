@@ -1,0 +1,172 @@
+"""Settings for pitchside, loaded from config.toml (all keys are optional)."""
+
+from __future__ import annotations
+
+import os
+import sys
+from dataclasses import dataclass, field, fields, is_dataclass
+from pathlib import Path
+
+try:  # Python 3.11+
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10
+    import tomli as tomllib  # type: ignore[no-redef]
+
+
+@dataclass
+class AIConfig:
+    model: str = "gemini-3.8-live"
+    voice: str = "Kore"
+    # Leave empty and set the GEMINI_API_KEY environment variable instead (safer).
+    api_key: str = ""
+    # Extra instructions added to the built-in persona, e.g. "Support Arsenal."
+    persona: str = ""
+    # Detail level for images: "default", "low", "medium" or "high".
+    # "low" costs less but the AI may struggle to read the scoreboard.
+    media_resolution: str = "default"
+    # Experimental: lets the model speak up on its own when it sees something,
+    # if the model supports it.
+    proactive_video: bool = False
+
+
+@dataclass
+class CaptureConfig:
+    # "auto" tries dxcam (fast, works with most games on Windows), then mss.
+    backend: str = "auto"
+    # 0 = your main monitor, 1 = second monitor, ...
+    monitor: int = 0
+    # How often your PC checks the screen for goals and pauses (cheap, local).
+    detect_fps: float = 15.0
+    # Longest side of the images sent to the AI. Gemini works best at 768.
+    send_size: int = 768
+
+
+@dataclass
+class StreamConfig:
+    # Seconds between "background" frames sent to the AI so it keeps up with
+    # the match. Lower = more aware but more expensive. Never below 1.0.
+    ambient_every_seconds: float = 2.0
+    # If above 0, every N seconds the AI is invited to say something short
+    # about the match even if you haven't spoken. 0 = off.
+    nudge_every_seconds: float = 0.0
+    # Say something when you pause or unpause the game.
+    talk_on_pause: bool = False
+
+
+@dataclass
+class EventsConfig:
+    # Box around the two score numbers in the scoreboard, as fractions of the
+    # screen: [left, top, width, height]. Run `python -m pitchside calibrate`
+    # to set it. Keep the match clock OUT of the box.
+    score_box: list = field(default_factory=lambda: [0.105, 0.045, 0.045, 0.035])
+    # Percent of the score box's pixels that must differ from the last score
+    # to count as a new score.
+    score_change_threshold: float = 3.0
+    # The score box counts as "still" when less than this percent of it changes
+    # between checks. Raise it if the scoreboard is see-through.
+    score_still_threshold: float = 1.0
+    # The new score must stay still this long before it counts (filters replays).
+    score_stable_seconds: float = 1.0
+    # Whole-screen change (0-255 average) between two checks that counts as a
+    # camera cut, such as the start of a replay.
+    scene_cut_threshold: float = 30.0
+    # Screen frozen this long = paused / in a menu.
+    pause_seconds: float = 2.5
+    # Whole-screen movement below this counts as "frozen".
+    pause_threshold: float = 1.0
+    # Minimum seconds between two events of the same kind.
+    cooldown_seconds: float = 8.0
+
+
+@dataclass
+class AudioConfig:
+    # Device number or part of its name; run `python -m pitchside devices`.
+    # Leave empty for the Windows default.
+    input_device: str = ""
+    output_device: str = ""
+    # Turn on if you use speakers instead of headphones, so the AI doesn't
+    # hear itself. You won't be able to interrupt it while it talks.
+    mute_mic_while_ai_speaks: bool = False
+
+
+@dataclass
+class Config:
+    ai: AIConfig = field(default_factory=AIConfig)
+    capture: CaptureConfig = field(default_factory=CaptureConfig)
+    stream: StreamConfig = field(default_factory=StreamConfig)
+    events: EventsConfig = field(default_factory=EventsConfig)
+    audio: AudioConfig = field(default_factory=AudioConfig)
+
+    def api_key(self) -> str:
+        return (
+            os.environ.get("GEMINI_API_KEY")
+            or os.environ.get("GOOGLE_API_KEY")
+            or self.ai.api_key
+        ).strip()
+
+
+class ConfigError(ValueError):
+    pass
+
+
+def _apply(section_obj, values: dict, section_name: str) -> None:
+    known = {f.name: f for f in fields(section_obj)}
+    for key, value in values.items():
+        if key not in known:
+            print(f"[config] ignoring unknown setting [{section_name}] {key}", file=sys.stderr)
+            continue
+        default = getattr(section_obj, key)
+        if isinstance(default, bool):
+            if not isinstance(value, bool):
+                raise ConfigError(f"[{section_name}] {key} must be true or false")
+        elif isinstance(default, (int, float)) and not isinstance(default, bool):
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ConfigError(f"[{section_name}] {key} must be a number")
+            value = type(default)(value) if isinstance(default, float) else value
+        elif isinstance(default, list):
+            if not isinstance(value, list):
+                raise ConfigError(f"[{section_name}] {key} must be a list")
+        elif isinstance(default, str):
+            value = str(value)
+        setattr(section_obj, key, value)
+
+
+def validate(cfg: Config) -> None:
+    box = cfg.events.score_box
+    if len(box) != 4 or not all(isinstance(v, (int, float)) for v in box):
+        raise ConfigError("[events] score_box must be four numbers: [left, top, width, height]")
+    left, top, width, height = box
+    if not (0 <= left < 1 and 0 <= top < 1 and 0 < width <= 1 and 0 < height <= 1):
+        raise ConfigError("[events] score_box values must be fractions between 0 and 1")
+    if left + width > 1 or top + height > 1:
+        raise ConfigError("[events] score_box goes off the edge of the screen")
+    if cfg.stream.ambient_every_seconds < 1.0:
+        raise ConfigError("[stream] ambient_every_seconds can't be below 1.0 (Gemini Live takes 1 frame per second at most)")
+    if cfg.capture.detect_fps <= 0:
+        raise ConfigError("[capture] detect_fps must be above 0")
+    if cfg.capture.backend not in ("auto", "dxcam", "mss"):
+        raise ConfigError('[capture] backend must be "auto", "dxcam" or "mss"')
+    if cfg.ai.media_resolution not in ("default", "low", "medium", "high"):
+        raise ConfigError('[ai] media_resolution must be "default", "low", "medium" or "high"')
+    if cfg.stream.nudge_every_seconds < 0:
+        raise ConfigError("[stream] nudge_every_seconds can't be negative (use 0 for off)")
+    if cfg.capture.send_size < 256:
+        raise ConfigError("[capture] send_size should be at least 256")
+
+
+def load(path: str | os.PathLike | None = None) -> Config:
+    cfg = Config()
+    p = Path(path) if path else Path("config.toml")
+    if p.exists():
+        with p.open("rb") as fh:
+            data = tomllib.load(fh)
+        for section_name, values in data.items():
+            section = getattr(cfg, section_name, None)
+            if section is None or not is_dataclass(section) or not isinstance(values, dict):
+                print(f"[config] ignoring unknown section [{section_name}]", file=sys.stderr)
+                continue
+            _apply(section, values, section_name)
+    elif path:
+        raise ConfigError(f"config file not found: {p}")
+    validate(cfg)
+    return cfg
