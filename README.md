@@ -5,7 +5,8 @@ A voice buddy that watches you play FIFA 19 on your PC and talks with you about 
 You talk, it talks back. It sees your screen, notices when someone scores, and reacts out loud,
 like a friend on the couch. When you pause, you can ask it about tactics, subs or transfers.
 
-It runs on Windows with Python and uses Google's **Gemini Live API** for the voice conversation.
+It's a Windows app (open it from your Desktop or Start menu) built with Python, and it uses Google's
+**Gemini Live API** for the voice conversation.
 
 ## How it works
 
@@ -36,75 +37,75 @@ What to expect: it reacts to goals within a couple of seconds and chats well abo
 screen. It is **not** a live play-by-play commentator. It's always a moment behind and can miss fast
 moments.
 
-## Setup (Windows)
+## Install (Windows)
 
 1. **Install Python 3.11 or newer** from <https://www.python.org/downloads/>. In the installer, tick
-   "Add python.exe to PATH".
+   **"Add python.exe to PATH"**.
 
-2. **Get a Gemini API key** from Google AI Studio: <https://aistudio.google.com/apikey>.
-   Using the API costs money once you go past the free allowance; check Google's pricing page.
+2. **Download Pitchside.** On this page, click **Code > Download ZIP** and unzip it somewhere like
+   your Documents folder, or clone it with git.
 
-3. **Download pitchside and install what it needs.** In PowerShell:
+3. **Double-click `install-windows.bat`** in the Pitchside folder. It installs what Pitchside needs
+   (a few minutes the first time) and adds **Pitchside** to your Desktop and Start menu.
+   If Windows shows "Windows protected your PC", click **More info > Run anyway**: the script is
+   in this repo, so you can read it first.
 
-   ```powershell
-   git clone https://github.com/hopeloy17/pitchside.git
-   cd pitchside
-   python -m venv .venv
-   .venv\Scripts\Activate.ps1
-   pip install -r requirements.txt
-   copy config.example.toml config.toml
-   ```
+4. **Set FIFA 19 to Borderless or Windowed** display mode in its graphics settings. In exclusive
+   fullscreen, screen capture can come out black.
 
-   If PowerShell refuses to run `Activate.ps1`, run
-   `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` once and try again.
+5. **Use headphones.** Otherwise the mic hears the game and Pitchside's own voice.
 
-4. **Save your API key** (once; then open a new PowerShell window):
+## Using the app
 
-   ```powershell
-   setx GEMINI_API_KEY "paste-your-key-here"
-   ```
+Open **Pitchside** from your Desktop or Start menu.
 
-5. **Set FIFA 19 to Borderless or Windowed** display mode in its graphics settings. In
-   exclusive fullscreen, screen capture can come out black.
+1. **Add your Gemini API key.** Click **Add API key** (or **Settings**), then **Get a free key**,
+   which opens Google AI Studio. Paste the key and press **Save**. Using the API costs money once
+   you go past the free allowance; check Google's pricing page.
 
-6. **Use headphones.** Otherwise the mic hears the game and the AI's own voice. If you must use
-   speakers, set `mute_mic_while_ai_speaks = true` in `config.toml`.
+2. **Calibrate the scoreboard.** Start a match in FIFA, click **Calibrate scoreboard**, then
+   **Capture in 5 seconds**, and switch to FIFA. Pitchside takes a screenshot and comes back. Drag
+   a tight box around **the two score numbers only, not the match clock**, and press **Save**.
 
-## First run
+3. **Test detection (free).** Click **Test detection**, go back to FIFA, and score a goal or pause.
+   "Scoreboard changed" and "Game paused" should appear in the conversation. The preview shows
+   your screen with a yellow box where Pitchside looks for the score. Nothing is sent to the AI.
 
-Each time, open PowerShell in the `pitchside` folder and run `.venv\Scripts\Activate.ps1` first.
+4. **Press Start** and talk. The conversation fills in as you both speak, the preview shows the
+   last image the AI was sent, and the mic meter shows Pitchside can hear you. Press **Stop** when
+   you're done.
 
-1. **Show it where the score is.** Start a match in FIFA, then run:
+**Settings** has your API key, the voice, a box to tell Pitchside about you ("I support Arsenal,
+be cheeky"), how often to send screenshots, whether it chimes in on its own, which monitor FIFA
+is on, and your microphone and speakers.
 
-   ```powershell
-   python -m pitchside calibrate
-   ```
+Your settings are saved in `config.toml` in the Pitchside folder. It's in `.gitignore`, so your
+API key is never committed. If something goes wrong, `pitchside.log` in the same folder says what.
 
-   Switch to FIFA within 5 seconds. A window then shows the screenshot: drag a tight box around
-   **the two score numbers only, not the match clock**, and press Enter. This is saved in `config.toml`.
+To remove the shortcuts, run `.venv\Scripts\python -m pitchside.shortcuts --remove` in the
+Pitchside folder, then delete the folder.
 
-2. **Test goal detection for free** (no AI, no cost):
+## Command line (optional)
 
-   ```powershell
-   python -m pitchside watch --debug --save-cards cards
-   ```
+Everything also works from a terminal. In the Pitchside folder:
 
-   Score a goal. You should see `score_changed`, and the `cards` folder gets the image the AI would
-   receive. Pause the game and you should see `paused`. Press Ctrl+C to stop.
+```powershell
+.venv\Scripts\Activate.ps1
+python -m pitchside calibrate
+python -m pitchside watch --debug --save-cards cards
+python -m pitchside
+```
 
-3. **Start your buddy:**
-
-   ```powershell
-   python -m pitchside
-   ```
-
-   Talk whenever you like. What you both say is printed in the window. Press Ctrl+C to quit.
+The command line reads the same `config.toml`. Instead of putting your key in Settings you can set
+the `GEMINI_API_KEY` environment variable (`setx GEMINI_API_KEY "your-key"`, then open a new
+terminal); it takes priority over the key in Settings.
 
 ## Commands
 
 | Command | What it does |
 | --- | --- |
-| `python -m pitchside` | Start the voice buddy |
+| `python -m pitchside app` | Open the Pitchside window |
+| `python -m pitchside` | Start the voice buddy in the terminal |
 | `python -m pitchside watch [--debug] [--save-cards FOLDER]` | Test detection without the AI |
 | `python -m pitchside calibrate [--image FILE]` | Mark where the score is (or use a saved screenshot) |
 | `python -m pitchside devices` | List microphones and speakers |
@@ -112,8 +113,8 @@ Each time, open PowerShell in the `pitchside` folder and run `.venv\Scripts\Acti
 
 ## Settings
 
-Everything is in `config.toml` (copied from `config.example.toml`, where each setting is explained).
-The ones you're most likely to change:
+The app's **Settings** window covers the common ones. Everything is also in `config.toml`
+(`config.example.toml` explains each setting), including the detection numbers below:
 
 | Setting | Default | What it does |
 | --- | --- | --- |
@@ -128,7 +129,7 @@ The ones you're most likely to change:
 
 ## Troubleshooting
 
-- **No goals detected:** run `watch --debug` and score. "score box vs last score" should jump above
+- **No goals detected:** click **Test detection** (or run `watch --debug`) and score. "score box vs last score" should jump above
   the "new score at" number. If "score box moving" never drops below its "still below" number, your
   box includes the clock or something animated: recalibrate tighter, or raise `score_still_threshold`.
 - **False goals:** raise `score_change_threshold` a little.
@@ -136,7 +137,8 @@ The ones you're most likely to change:
   `backend = "mss"` under `[capture]`.
 - **The AI hears itself or the game:** use headphones, or turn on `mute_mic_while_ai_speaks`.
 - **Wrong mic or speakers:** `python -m pitchside devices`, then set `[audio]` in `config.toml`.
-- **Something else went wrong:** run with `$env:PITCHSIDE_DEBUG=1` to see the full error.
+- **The app closes or does nothing:** look in `pitchside.log` in the Pitchside folder.
+- **Something else went wrong in the terminal version:** run with `$env:PITCHSIDE_DEBUG=1` to see the full error.
 
 ## Costs
 
@@ -152,20 +154,25 @@ pip install -r requirements-dev.txt
 python -m pytest
 ```
 
-The tests use fake match frames and a fake Gemini session, so they need no game, no key and no
-network.
+The tests use fake match frames, a fake Gemini session and fake audio, so they need no game, no
+key and no network. The window test is skipped when there's no screen.
 
 ## Project layout
 
 ```
+install-windows.bat   one-click setup: installs packages, adds the shortcuts
 pitchside/
-  __main__.py   command line (run, watch, calibrate, devices)
+  gui.py        the app window, settings and calibration screens
+  engine.py     runs everything in the background for the window
+  shortcuts.py  Desktop and Start menu shortcuts
+  __main__.py   command line (app, run, watch, calibrate, devices)
   capture.py    screen capture (dxcam or mss) and the background watcher thread
   events.py     goal / pause / camera-cut detection
   cards.py      frame buffer, JPEG encoding, the 2x2 goal card
   session.py    the Gemini Live conversation, reconnects, when to send images
   audio.py      microphone and speaker streams
   calibrate.py  the score-box picker
-  config.py     settings and their defaults
-tests/          tests with fake frames and a fake session
+  config.py     settings, their defaults, and saving them
+  assets/       app icon (drawn by tools/make_icon.py)
+tests/          tests with fake frames, a fake session and the window
 ```
