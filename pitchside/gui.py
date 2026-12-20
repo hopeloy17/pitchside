@@ -437,7 +437,8 @@ class PitchsideApp(ctk.CTk):
                 self._engine_finished()
                 self._set_status("stopped", "")
             elif a in ("live", "reconnecting") and b:
-                self._add_line("info" if a == "live" else "error", b)
+                quiet_retry = b == "Reconnecting..."
+                self._add_line("info" if a == "live" or quiet_retry else "error", b)
         elif kind == "line":
             if a == "you_partial":
                 self.live_label.configure(text=f"You: {b}", text_color=COLORS["you"])

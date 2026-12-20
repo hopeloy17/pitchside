@@ -131,7 +131,8 @@ def cmd_run(args) -> None:
                     break
                 continue
             if kind == "status":
-                print(f"[pitchside] {b}")
+                if b:
+                    print(f"[pitchside] {b}")
                 if a == "error":
                     exit_code = 1
                 if a in ("stopped", "error"):

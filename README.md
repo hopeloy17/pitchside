@@ -163,6 +163,9 @@ The app's **Settings** window covers the common ones. Everything is also in `con
   If it still happens, check the model name in Settings (it should be `gemini-3.8-live`).
 - **"Google refused the connection (HTTP 400/401/403)":** your API key is wrong or turned off.
   Make a new one in Google AI Studio and paste it in Settings.
+- **"Connection dropped" every 10 minutes or so, or "already connected to an existing client":**
+  update to the latest Pitchside. Google ends each live connection after about 10 minutes; the app
+  now reconnects at a quiet moment and carries on the conversation.
 - **It stops talking when you press buttons or there's background noise:** set the mic filter
   to Strong in Settings > Audio. If you still can't get a word in, try Normal.
 - **It talks too much or too little:** change "Coaching tips during play" in Settings > Coaching.

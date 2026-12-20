@@ -450,3 +450,80 @@ def test_clean_name():
     assert clean_name("  Pierre!! ") == "Pierre"
     assert clean_name(None) == ""
     assert len(clean_name("x" * 100)) == 30
+
+
+class RecordingClient:
+    """Hands out scripted sessions and remembers which resume handle each connect used."""
+
+    def __init__(self, plan):
+        self.plan = list(plan)  # each item: an Exception to raise, or a coroutine fn(session) to drive it
+        self.handles = []
+        self.aio = self
+        self.live = self
+
+    @contextlib.asynccontextmanager
+    async def connect(self, model, config):
+        self.handles.append(config.session_resumption.handle)
+        step = self.plan.pop(0) if self.plan else None
+        if isinstance(step, Exception):
+            raise step
+        session = FakeSession()
+        if step is not None:
+            asyncio.get_running_loop().create_task(step(session))
+        yield session
+
+
+def test_go_away_reconnects_quietly_and_keeps_the_conversation(cfg):
+    states = []
+
+    async def first(session):
+        await session.incoming.put(
+            types.LiveServerMessage(
+                session_resumption_update=types.LiveServerSessionResumptionUpdate(new_handle="h1", resumable=True)
+            )
+        )
+        await session.incoming.put(types.LiveServerMessage(go_away=types.LiveServerGoAway(time_left="5s")))
+
+    async def scenario():
+        client = RecordingClient([first])
+        buddy = LiveBuddy(
+            cfg, filled_buffer(), FakeSpeaker(), asyncio.Queue(), client=client, say=lambda s: None,
+            on_state=lambda st, text: states.append((st, text)),
+        )
+        task = asyncio.create_task(buddy.run_forever())
+        await asyncio.sleep(0.6)
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        return client
+
+    client = asyncio.run(scenario())
+    assert client.handles[:2] == [None, "h1"]  # second connection resumed the conversation
+    assert not any(st == "reconnecting" for st, _ in states)  # no scary message
+    assert ("live", "") in states
+
+
+def test_refused_resume_retries_once_then_starts_fresh(cfg):
+    refused = ConnectionError("1008 None. BidiGenerateContent session is already connected to an existing client")
+
+    async def scenario():
+        client = RecordingClient([refused, refused, None])
+        buddy = LiveBuddy(cfg, filled_buffer(), FakeSpeaker(), asyncio.Queue(), client=client, say=lambda s: None)
+        buddy.handle = "old"
+        buddy.resume_retry_wait = 0.05
+        task = asyncio.create_task(buddy.run_forever())
+        await asyncio.sleep(0.5)
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        return client
+
+    client = asyncio.run(scenario())
+    assert client.handles[:3] == ["old", "old", None]
+
+
+def test_parse_seconds():
+    from pitchside.session import parse_seconds
+
+    assert parse_seconds("12s") == 12.0 and parse_seconds("1.5s") == 1.5
+    assert parse_seconds(None) == 5.0 and parse_seconds("junk") == 5.0

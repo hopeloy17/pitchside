@@ -301,6 +301,29 @@ def build_connect_config(cfg: Config, handle: str | None):
     return types.LiveConnectConfig(**kwargs)
 
 
+class PlannedReconnect(Exception):
+    """Google said the connection will close soon (each one lasts about 10
+    minutes), so we close it ourselves at a quiet moment and resume."""
+
+
+def is_resume_rejected(exc: BaseException) -> bool:
+    text = str(exc).lower()
+    return "already connected" in text or "resum" in text or "session handle" in text
+
+
+def parse_seconds(value, default: float = 5.0) -> float:
+    """Google sends durations like "12s" or "1.5s"."""
+    if value is None:
+        return default
+    if isinstance(value, (int, float)):
+        return float(value)
+    total = getattr(value, "total_seconds", None)
+    if callable(total):
+        return float(total())
+    m = re.match(r"\s*([0-9.]+)\s*s?\s*$", str(value))
+    return float(m.group(1)) if m else default
+
+
 def handshake_status(exc: BaseException) -> int | None:
     """HTTP status if Google refused the connection before it opened."""
     response = getattr(exc, "response", None)
@@ -385,6 +408,9 @@ class LiveBuddy:
         self._client = client
         self._you = ""
         self._ai = ""
+        self._go_away = asyncio.Event()
+        self._go_away_deadline = 0.0
+        self.resume_retry_wait = 2.0
 
     # -- called from the capture thread via loop.call_soon_threadsafe ------
     def push_event(self, event: GameEvent) -> None:
@@ -412,20 +438,46 @@ class LiveBuddy:
     async def run_forever(self) -> None:
         backoff = 1.0
         failures = 0
+        resume_failures = 0
+        quiet = False  # planned reconnects don't need announcing
         while True:
             started = time.monotonic()
+            resuming = self.handle is not None
             try:
-                if failures == 0:
+                if failures == 0 and not quiet:
                     self.on_state("connecting", f"Connecting to {self.cfg.ai.model}...")
                 async with self.client().aio.live.connect(
                     model=self.cfg.ai.model, config=build_connect_config(self.cfg, self.handle)
                 ) as session:
-                    self.on_state("live", "Connected" + (" again" if self.handle else "") + ". Talk any time.")
+                    resume_failures = 0
+                    if quiet:
+                        log.info("reconnected after Google's 10-minute connection limit")
+                        self.on_state("live", "")
+                    else:
+                        self.on_state("live", "Connected" + (" again" if resuming else "") + ". Talk any time.")
+                    quiet = False
                     await self.run_session(session)
                 raise ConnectionError("session closed")
             except asyncio.CancelledError:
                 raise
+            except PlannedReconnect:
+                quiet = True
+                backoff, failures = 1.0, 0
+                continue
             except Exception as exc:
+                quiet = False
+                if resuming and is_resume_rejected(exc):
+                    # Google still thinks the old connection owns the conversation.
+                    resume_failures += 1
+                    log.warning("resuming was refused (%r), attempt %d", exc, resume_failures)
+                    if resume_failures == 1:
+                        self.on_state("reconnecting", "Reconnecting...")
+                        await asyncio.sleep(self.resume_retry_wait)
+                    else:
+                        self.handle = None
+                        resume_failures = 0
+                        self.on_state("reconnecting", "Couldn't pick up the old conversation, so starting a fresh one...")
+                    continue
                 lasted = time.monotonic() - started
                 log.warning("live session ended after %.0fs: %r", lasted, exc)
                 body = getattr(getattr(exc, "response", None), "body", None)
@@ -445,10 +497,12 @@ class LiveBuddy:
     async def run_session(self, session) -> None:
         while not self.mic_queue.empty():  # don't send audio from before we connected
             self.mic_queue.get_nowait()
+        self._go_away.clear()
         tasks = [
             asyncio.create_task(self._send_audio(session), name="send_audio"),
             asyncio.create_task(self._send_frames(session), name="send_frames"),
             asyncio.create_task(self._receive(session), name="receive"),
+            asyncio.create_task(self._watch_go_away(), name="go_away"),
         ]
         try:
             done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
@@ -542,6 +596,14 @@ class LiveBuddy:
                 self.policy.note_tip(time.monotonic())
                 await self._send_text(session, PAUSE_CUE)
 
+    async def _watch_go_away(self) -> None:
+        """After Google's warning, wait for a quiet moment (or the deadline),
+        then end this connection so run_forever resumes on a fresh one."""
+        await self._go_away.wait()
+        while time.monotonic() < self._go_away_deadline and (self.speaker.playing or self._ai):
+            await asyncio.sleep(0.1)
+        raise PlannedReconnect()
+
     # -- receiving -----------------------------------------------------------
     async def _receive(self, session) -> None:
         while True:
@@ -591,6 +653,13 @@ class LiveBuddy:
         update = getattr(msg, "session_resumption_update", None)
         if update is not None and update.resumable and update.new_handle:
             self.handle = update.new_handle
+
+        go_away = getattr(msg, "go_away", None)
+        if go_away is not None and not self._go_away.is_set():
+            left = parse_seconds(getattr(go_away, "time_left", None))
+            log.info("Google will close this connection in %.1fs; reconnecting at a quiet moment", left)
+            self._go_away_deadline = time.monotonic() + max(0.0, left - 1.5)
+            self._go_away.set()
 
         sc = getattr(msg, "server_content", None)
         if sc is None:
