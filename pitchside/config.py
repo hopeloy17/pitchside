@@ -17,6 +17,9 @@ except ModuleNotFoundError:  # Python 3.10
 @dataclass
 class AIConfig:
     model: str = "gemini-3.8-live"
+    # Google serves the live voice API on v1beta. Only change this if Google
+    # moves it.
+    api_version: str = "v1beta"
     voice: str = "Kore"
     # Leave empty and set the GEMINI_API_KEY environment variable instead (safer).
     api_key: str = ""

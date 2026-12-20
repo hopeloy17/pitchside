@@ -37,6 +37,18 @@ def friendly_error(exc: BaseException) -> str:
     name = type(exc).__name__
     if "no gemini api key" in low:
         return "Add your Gemini API key in Settings first."
+    from .session import handshake_status
+
+    status = handshake_status(exc)
+    if status in (400, 401, 403):
+        return f"Google refused the connection (HTTP {status}). Check your Gemini API key in Settings."
+    if status == 404:
+        return (
+            "Google couldn't find the live voice service (HTTP 404). "
+            "Check the model name in Settings, and make sure you have the latest Pitchside."
+        )
+    if status is not None:
+        return f"Google refused the connection (HTTP {status}). Try again in a minute."
     if "api key" in low or "api_key" in low:
         return "Google didn't accept your Gemini API key. Check it in Settings."
     if "portaudio" in low or name == "PortAudioError" or "device" in low and ("input" in low or "output" in low):

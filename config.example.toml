@@ -3,6 +3,8 @@
 
 [ai]
 model = "gemini-3.8-live"
+# Google serves the live voice API on v1beta. Only change this if Google moves it.
+api_version = "v1beta"
 voice = "Kore"
 # Better: leave this empty and set the GEMINI_API_KEY environment variable.
 # config.toml is in .gitignore so it won't be committed, but be careful anyway.

@@ -4,7 +4,9 @@ Gemini Live and plays its replies."""
 from __future__ import annotations
 
 import asyncio
+import logging
 import math
+import re
 import time
 from typing import Callable
 
@@ -14,6 +16,8 @@ import numpy as np
 from .cards import CARD_LAYOUT_TEXT, FrameBuffer, encode_jpeg, make_event_card
 from .config import Config
 from .events import EventKind, GameEvent
+
+log = logging.getLogger("pitchside")
 
 MIN_FRAME_GAP = 1.0  # Gemini Live takes at most one image per second
 PAUSED_AMBIENT_EVERY = 10.0  # while paused, the screen barely changes
@@ -137,13 +141,39 @@ def build_connect_config(cfg: Config, handle: str | None):
     return types.LiveConnectConfig(**kwargs)
 
 
+def handshake_status(exc: BaseException) -> int | None:
+    """HTTP status if Google refused the connection before it opened."""
+    response = getattr(exc, "response", None)
+    status = getattr(response, "status_code", None) or getattr(exc, "status_code", None)
+    if isinstance(status, int):
+        return status
+    m = re.search(r"rejected WebSocket connection: HTTP (\d{3})", str(exc))
+    return int(m.group(1)) if m else None
+
+
 def is_fatal(exc: BaseException) -> bool:
     """Errors that reconnecting won't fix, such as a bad API key or model name."""
+    status = handshake_status(exc)
+    if status is not None:
+        return 400 <= status < 500 and status != 429  # 429 = busy, worth retrying
     text = str(exc).lower()
     code = getattr(exc, "code", None)
     if code in (400, 401, 403, 404):
         return True
     return any(s in text for s in ("api key", "api_key", "permission denied", "not found", "not supported"))
+
+
+def make_client(cfg: Config, key: str):
+    """A Gemini Developer API client that always uses the live API's version,
+    whatever the SDK's default or any GOOGLE_GENAI_* environment variables say."""
+    from google import genai
+    from google.genai import types
+
+    return genai.Client(
+        api_key=key,
+        vertexai=False,
+        http_options=types.HttpOptions(api_version=cfg.ai.api_version or "v1beta"),
+    )
 
 
 def format_line(kind: str, text: str) -> str:
@@ -206,15 +236,13 @@ class LiveBuddy:
     # -- connection management ---------------------------------------------
     def client(self):
         if self._client is None:
-            from google import genai
-
             key = self.cfg.api_key()
             if not key:
                 raise RuntimeError(
                     "No Gemini API key. Set the GEMINI_API_KEY environment variable "
                     "(see the README) or put api_key in config.toml."
                 )
-            self._client = genai.Client(api_key=key)
+            self._client = make_client(self.cfg, key)
         return self._client
 
     async def run_forever(self) -> None:
@@ -235,6 +263,10 @@ class LiveBuddy:
                 raise
             except Exception as exc:
                 lasted = time.monotonic() - started
+                log.warning("live session ended after %.0fs: %r", lasted, exc)
+                body = getattr(getattr(exc, "response", None), "body", None)
+                if body:
+                    log.warning("server said: %s", bytes(body)[:500])
                 if lasted > 20:
                     backoff, failures = 1.0, 0
                 failures += 1

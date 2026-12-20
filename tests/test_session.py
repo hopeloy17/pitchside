@@ -271,3 +271,44 @@ def test_bad_api_key_stops_right_away(cfg):
         return client
 
     assert asyncio.run(scenario()).calls == 1
+
+
+def test_client_always_uses_the_live_api_version(cfg, monkeypatch):
+    """google-genai 3.x defaults to API v1, where the live endpoint doesn't
+    exist (HTTP 404). The app must pin v1beta, even if env vars say otherwise."""
+    from google.genai import live
+
+    monkeypatch.setenv("GOOGLE_GENAI_API_VERSION", "v1")
+    monkeypatch.setenv("GOOGLE_GENAI_USE_VERTEXAI", "true")
+    cfg.ai.api_key = "test-key"
+    buddy = LiveBuddy(cfg, FrameBuffer(), FakeSpeaker(), asyncio.Queue(), say=lambda s: None)
+    api = buddy.client()._api_client
+    assert not api.vertexai
+    opts = live._merge_live_http_options(api._http_options, None)
+    assert opts.api_version == "v1beta"
+    assert api._websocket_base_url(opts).startswith("wss://generativelanguage.googleapis.com")
+
+
+def test_refused_handshakes_are_fatal_except_busy():
+    assert is_fatal(Exception("server rejected WebSocket connection: HTTP 404"))
+    assert is_fatal(Exception("server rejected WebSocket connection: HTTP 403"))
+    assert not is_fatal(Exception("server rejected WebSocket connection: HTTP 429"))
+    assert not is_fatal(Exception("server rejected WebSocket connection: HTTP 503"))
+
+
+def test_404_handshake_stops_with_a_clear_message(cfg):
+    from pitchside.engine import friendly_error
+
+    class InvalidStatus(Exception):
+        pass
+
+    async def scenario():
+        client = FakeClient(fail_times=99, error=InvalidStatus("server rejected WebSocket connection: HTTP 404"))
+        buddy = LiveBuddy(cfg, FrameBuffer(), FakeSpeaker(), asyncio.Queue(), client=client, say=lambda s: None)
+        with pytest.raises(InvalidStatus) as info:
+            await asyncio.wait_for(buddy.run_forever(), timeout=2)
+        return client, info.value
+
+    client, exc = asyncio.run(scenario())
+    assert client.calls == 1  # no pointless retries
+    assert "HTTP 404" in friendly_error(exc) and "live voice service" in friendly_error(exc)

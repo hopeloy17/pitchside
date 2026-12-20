@@ -135,6 +135,11 @@ The app's **Settings** window covers the common ones. Everything is also in `con
 - **False goals:** raise `score_change_threshold` a little.
 - **"screen capture is coming out black":** switch FIFA to Borderless/Windowed, or try
   `backend = "mss"` under `[capture]`.
+- **"Connection dropped ... HTTP 404" or "Google couldn't find the live voice service":** update to
+  the latest Pitchside. Older versions connected to the wrong version of Google's API.
+  If it still happens, check the model name in Settings (it should be `gemini-3.8-live`).
+- **"Google refused the connection (HTTP 400/401/403)":** your API key is wrong or turned off.
+  Make a new one in Google AI Studio and paste it in Settings.
 - **The AI hears itself or the game:** use headphones, or turn on `mute_mic_while_ai_speaks`.
 - **Wrong mic or speakers:** `python -m pitchside devices`, then set `[audio]` in `config.toml`.
 - **The app closes or does nothing:** look in `pitchside.log` in the Pitchside folder.
