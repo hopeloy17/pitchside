@@ -3,6 +3,8 @@ config.toml
 config.tmp
 .env
 pitchside.log
+learned.json
+learned.tmp
 pitchside.log.*
 
 # Python

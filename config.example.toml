@@ -38,8 +38,8 @@ send_size = 768
 # Seconds between background screenshots sent to the AI (1.0 or more).
 # Lower = more aware of the match, but more expensive.
 ambient_every_seconds = 2.0
-# Every N seconds the AI looks back over play and gives one tip, but only if it
-# has spotted a clear pattern. 0 = no tips unless you ask.
+# At most one unprompted tip or look-back this often, and only when the match
+# analyst is confident about what happened. 0 = only when you ask.
 tips_every_seconds = 120
 # Give a quick review when you pause the game.
 talk_on_pause = false
@@ -75,3 +75,19 @@ mute_mic_while_ai_speaks = false
 mic_filter = "strong"
 # Talking over the AI makes it stop and listen. false = it always finishes.
 allow_interrupt = true
+
+[analyst]
+# A second Gemini model that studies the last half minute of play before
+# anything is said about it. false = the voice only has its own snapshots.
+enabled = true
+# "gemini-3.6-flash" (smart) or "gemini-3.5-flash-lite" (cheaper).
+model = "gemini-3.6-flash"
+# How often it studies play. Each look costs a little, like a short request.
+every_seconds = 40
+# How far back each look goes, and how many screenshots it uses.
+span_seconds = 30
+frames = 10
+
+[learning]
+# Remember what you liked, what annoyed you, and how you play, for next time.
+enabled = true

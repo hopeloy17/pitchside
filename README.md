@@ -75,12 +75,28 @@ Open **Pitchside** from your Desktop or Start menu.
    last image the AI was sent, and the mic meter shows Pitchside can hear you. Press **Stop** when
    you're done.
 
-**What it talks about.** Pitchside is a hype man who knows the game. When you score it celebrates,
-and adds a quick pointer if there is one ("that could've been saved though, finesse it to the far
-post next time, RB + B"). When you concede, it backs you up and gives one fix. Otherwise it stays
-quiet and watches. At most every couple of minutes it gives one tip, but only if it has spotted a
-clear pattern: where you keep losing the ball, getting stuck in your own half, not getting good
-chances, misplaced passes, or a better pass to use, with the exact buttons for your controller.
+**What it talks about.** Pitchside is a hype man who knows the game. Two AIs work together:
+
+- The **voice** (Gemini Live) talks with you. It reacts instantly only to things it can't misread
+  from one screenshot: the score changing, a penalty, being caught short at the back on a
+  counter. Otherwise it stays quiet.
+- The **match analyst** (Gemini 3.6 Flash) studies the last 30 seconds of screenshots together
+  every 40 seconds. It keeps a running log of the match (who did what, where, the clock, who's
+  on top) and spots key plays and repeated problems, with how sure it is.
+
+Advice only comes when the analyst is confident about what happened, and it waits for a calm
+moment, like a replay or a pause, to bring it up as a look back: "that attack a minute ago, when
+Saka cut inside, the overlap was on". Ask "how am I doing?" and it checks with the analyst before
+answering. Both AIs also know a playbook of practical FIFA 19 tips from experienced players. It
+covers things like pulling centre-backs out, rushing the build-up, beating a high press, opponents
+camping in your half, and hesitating in the final third. They use a tip only when it fits what
+they actually saw.
+
+**It learns.** When you react to what it says ("that was useless", "nice one"), press **Good call**
+or **Not useful** in the app, or tell it how you play, it saves a short note and reads its notes
+at the start of every session. Problems that keep coming up in a match are noted too. See or clear
+everything in Settings > Learning. (This isn't retraining a model, but it means it adapts to you
+over time.)
 
 **Names.** Give it a name in Settings and it answers to it, and tell it what to call you. You can
 also change both mid-game just by saying so: "call yourself Pierre", "call me Boss". It saves the
@@ -90,7 +106,9 @@ change for next time.
 - **General:** your API key, its name and what it calls you, the voice, the accent (French by
   default; it always speaks English), and a box to tell it about you ("I support Arsenal").
 - **Coaching:** hype man or calm coach, your controller (Xbox or PlayStation button names), how
-  often it may give tips, and a quick review when you pause.
+  often it may give tips, the match analyst (smart, cheaper, or off) and how often it studies
+  play, and a quick review when you pause.
+- **Learning:** turn learning on or off, see what it has learned, or make it forget everything.
 - **Game:** how often it takes screenshots, image detail, and which monitor FIFA is on.
 - **Audio:** microphone and speakers, the **mic filter** (on Strong, controller clicks and
   background noise don't reach the AI, so it doesn't stop mid-sentence), and whether talking
@@ -143,7 +161,10 @@ The app's **Settings** window covers the common ones. Everything is also in `con
 | `[ai] voice` | `Kore` | Gemini voice name |
 | `[ai] media_resolution` | `default` | `low` is cheaper but reads the scoreboard worse |
 | `[stream] ambient_every_seconds` | `2.0` | Seconds between background screenshots (1.0 minimum). Lower = more aware, more expensive |
-| `[stream] tips_every_seconds` | `120` | At most one tip this often, only if it spots a clear pattern. 0 = off |
+| `[stream] tips_every_seconds` | `120` | At most one unprompted tip or look-back this often. 0 = only when you ask |
+| `[analyst] model` | `gemini-3.6-flash` | The match analyst; `gemini-3.5-flash-lite` is cheaper. `enabled = false` turns it off |
+| `[analyst] every_seconds` | `40` | How often the analyst studies the last 30 seconds |
+| `[learning] enabled` | `true` | Learn from your reactions and how you play (notes in `learned.json`) |
 | `[stream] talk_on_pause` | `false` | Quick review when you pause |
 | `[events] score_box` | a guess | Where the score is. Set it with `calibrate` |
 | `[audio] input_device` / `output_device` | Windows default | Device number or part of its name |
@@ -176,10 +197,12 @@ The app's **Settings** window covers the common ones. Everything is also in `con
 
 ## Costs
 
-Every screenshot and every second of audio uses Gemini tokens. A 90-minute session at one
+Every screenshot and every second of audio uses Gemini tokens, and each look by the match
+analyst is a small extra request (ten screenshots plus its notes). A 90-minute session at one
 screenshot every 2 seconds is up to about 2,700 images (fewer, because unchanged screens and
 paused time are skipped). To spend less, raise `ambient_every_seconds`, use
-`media_resolution = "low"`, and quit when you're not playing.
+`media_resolution = "low"`, pick the cheaper analyst or have it look less often, and quit when
+you're not playing.
 
 ## Developing
 
@@ -203,7 +226,10 @@ pitchside/
   capture.py    screen capture (dxcam or mss) and the background watcher thread
   events.py     goal / pause / camera-cut detection
   cards.py      frame buffer, JPEG encoding, the 2x2 goal card
-  session.py    the Gemini Live conversation, reconnects, when to send images
+  session.py    the Gemini Live conversation, its instructions and tools, reconnects
+  analyst.py    the match analyst and the coach's timing (what's worth saying, and when)
+  playbook.py   practical FIFA 19 tips from experienced players, by situation
+  learning.py   the notebook of what it has learned about you
   audio.py      microphone and speaker streams
   calibrate.py  the score-box picker
   config.py     settings, their defaults, and saving them

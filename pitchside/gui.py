@@ -23,6 +23,7 @@ from PIL import Image, ImageTk
 from . import __version__
 from .config import Config, ConfigError, EventsConfig, load, save, settings_path
 from .engine import Engine
+from .learning import KIND_TITLES, Notebook
 from .logs import setup as setup_logging
 
 log = logging.getLogger("pitchside")
@@ -41,6 +42,12 @@ TIP_CHOICES = {
 STYLE_CHOICES = {"Hype man who knows the game": "hype", "Calm coach": "calm"}
 CONTROLLER_CHOICES = {"Xbox (A, B, X, Y, RB...)": "xbox", "PlayStation (Cross, Circle, R1...)": "playstation"}
 ACCENTS = ["French", "No particular accent", "British", "Nigerian", "American", "Spanish", "Italian", "Brazilian"]
+ANALYST_CHOICES = {
+    "Smart: Gemini 3.6 Flash (recommended)": "gemini-3.6-flash",
+    "Cheaper: Gemini 3.5 Flash-Lite": "gemini-3.5-flash-lite",
+    "Off: no analyst": "",
+}
+ANALYST_EVERY = {"Every 30 seconds": 30, "Every 40 seconds": 40, "Every minute": 60}
 FILTER_CHOICES = {
     "Strong: only clear speech (recommended)": "strong",
     "Normal": "normal",
@@ -111,7 +118,9 @@ class PitchsideApp(ctk.CTk):
         self._last_image_at: float | None = None
         self._image_label_text = ""
         self._preview_image = None
+        self._last_ai_text = ""
         self.cfg = self._load_config()
+        self.notebook = Notebook(self.config_path.parent / "learned.json", enabled=self.cfg.learning.enabled)
 
         self.title("Pitchside")
         self.geometry("1100x720")
@@ -264,9 +273,22 @@ class PitchsideApp(ctk.CTk):
         top.grid(row=0, column=0, sticky="ew", padx=16, pady=(14, 4))
         top.grid_columnconfigure(0, weight=1)
         ctk.CTkLabel(top, text="Conversation", font=_font(14, "bold"), anchor="w").grid(row=0, column=0, sticky="w")
+        self.good_btn = ctk.CTkButton(
+            top, text="Good call", width=84, height=26, state="disabled", command=lambda: self.rate_last(True)
+        )
+        self.good_btn.grid(row=0, column=1, padx=(0, 6))
+        self.bad_btn = ctk.CTkButton(
+            top, text="Not useful", width=84, height=26, state="disabled", fg_color="#7f1d1d", hover_color="#991b1b",
+            command=lambda: self.rate_last(False),
+        )
+        self.bad_btn.grid(row=0, column=2, padx=(0, 6))
         ctk.CTkButton(
             top, text="Clear", width=64, height=26, fg_color="#374151", hover_color="#4b5563", command=self.clear_conversation
-        ).grid(row=0, column=1)
+        ).grid(row=0, column=3)
+        self.analyst_label = ctk.CTkLabel(
+            top, text="", font=_font(12), text_color=COLORS["info"], anchor="w", justify="left", wraplength=560
+        )
+        self.analyst_label.grid(row=1, column=0, columnspan=4, sticky="ew", pady=(4, 0))
         self.convo = ctk.CTkTextbox(right, wrap="word", font=_font(14), activate_scrollbars=True)
         self.convo.grid(row=1, column=0, sticky="nsew", padx=12, pady=(4, 6))
         for name, color in COLORS.items():
@@ -276,7 +298,13 @@ class PitchsideApp(ctk.CTk):
             right, text="", font=_font(13), text_color=COLORS["info"], anchor="w", justify="left", wraplength=560
         )
         self.live_label.grid(row=2, column=0, sticky="ew", padx=18, pady=(0, 12))
-        right.bind("<Configure>", lambda e: self.live_label.configure(wraplength=max(200, e.width - 40)))
+        right.bind(
+            "<Configure>",
+            lambda e: (
+                self.live_label.configure(wraplength=max(200, e.width - 40)),
+                self.analyst_label.configure(wraplength=max(200, e.width - 40)),
+            ),
+        )
         self._add_line("info", "Talk any time once you press Start. What you both say shows up here.")
 
     # -- conversation ----------------------------------------------------------
@@ -291,10 +319,26 @@ class PitchsideApp(ctk.CTk):
         elif kind == "ai":
             tb.insert("end", f"{self.ai_name}  ", "ai")
             tb.insert("end", text + "\n\n")
+            self._last_ai_text = text
+            self.good_btn.configure(state="normal")
+            self.bad_btn.configure(state="normal")
         else:
             tb.insert("end", text + "\n\n", kind if kind in COLORS else "info")
         tb.configure(state="disabled")
         tb.see("end")
+
+    def rate_last(self, liked: bool) -> None:
+        """Good call / Not useful on the last thing Pitchside said: saved so it learns."""
+        text = self._last_ai_text
+        if not text:
+            return
+        if self.engine is not None and self.engine.running:
+            self.engine.feedback(text, liked)
+        else:
+            self.notebook.add(f'"{text[:160]}"', "liked" if liked else "disliked")
+        self._add_line("info", "Noted: it'll do more of that." if liked else "Noted: it'll steer away from that.")
+        self.good_btn.configure(state="disabled")
+        self.bad_btn.configure(state="disabled")
 
     def clear_conversation(self) -> None:
         self.convo.configure(state="normal")
@@ -364,7 +408,10 @@ class PitchsideApp(ctk.CTk):
     def _start_engine(self, watch_only: bool) -> None:
         self._hide_banner()
         self._stopping = False
-        self.engine = Engine(self.cfg, watch_only=watch_only, **self.engine_kwargs)
+        self.notebook.enabled = self.cfg.learning.enabled
+        kwargs = dict(self.engine_kwargs)
+        kwargs.setdefault("notebook", self.notebook)
+        self.engine = Engine(self.cfg, watch_only=watch_only, **kwargs)
         self.engine.start()
         self._set_running_ui("watch" if watch_only else "live")
         self.info_label.configure(text="")
@@ -385,6 +432,7 @@ class PitchsideApp(ctk.CTk):
         self.mic_bar.set(0)
         self.talk_label.configure(text="quiet", text_color=COLORS["info"])
         self.live_label.configure(text="")
+        self.analyst_label.configure(text="")
         self._refresh_hints()
 
     # -- messages from the engine ----------------------------------------------
@@ -452,6 +500,8 @@ class PitchsideApp(ctk.CTk):
             self._show_preview(a, b)
         elif kind == "names":
             self._names_changed(a, b)
+        elif kind == "analysis":
+            self.analyst_label.configure(text=f"Analyst: {a}")
         elif kind == "capture":
             self._add_line("info", f"Watching your screen (capture method: {a}).")
         elif kind == "metrics":
@@ -564,7 +614,7 @@ class _Dialog(ctk.CTkToplevel):
 
 class SettingsWindow(_Dialog):
     def __init__(self, app: PitchsideApp, focus_key: bool = False):
-        super().__init__(app, "Pitchside settings", "660x720")
+        super().__init__(app, "Pitchside settings", "700x740")
         self.resizable(False, False)
         cfg = app._load_config()
         self.cfg = cfg
@@ -577,7 +627,8 @@ class SettingsWindow(_Dialog):
         coaching = tabs.add("Coaching")
         game = tabs.add("Game")
         audio = tabs.add("Audio")
-        for tab in (general, coaching, game, audio):
+        learning = tabs.add("Learning")
+        for tab in (general, coaching, game, audio, learning):
             tab.grid_columnconfigure(1, weight=1)
 
         # General
@@ -694,8 +745,30 @@ class SettingsWindow(_Dialog):
         r += 1
         ctk.CTkLabel(
             coaching,
-            text="A tip only comes if it has spotted a clear pattern: where you keep losing the ball,\n"
-            "getting stuck at the back, few good chances, misplaced passes, or a better pass to use.",
+            text="Tips and look-backs only come when the match analyst is sure what happened,\n"
+            "and wait for a calm moment like a replay or a pause.",
+            font=_font(11),
+            text_color=COLORS["info"],
+            justify="left",
+        ).grid(row=r, column=0, columnspan=2, sticky="w")
+        r += 1
+        ctk.CTkLabel(coaching, text="Match analyst", font=_font(13, "bold")).grid(row=r, column=0, sticky="w", pady=(18, 2))
+        self.analyst = ctk.CTkOptionMenu(coaching, values=list(ANALYST_CHOICES), width=280)
+        current = cfg.analyst.model if cfg.analyst.enabled else ""
+        self.analyst.set(next((k for k, v in ANALYST_CHOICES.items() if v == current), list(ANALYST_CHOICES)[0]))
+        self.analyst.grid(row=r, column=1, sticky="e", pady=(18, 2))
+        r += 1
+        ctk.CTkLabel(coaching, text="Studies your play", font=_font(13, "bold")).grid(row=r, column=0, sticky="w", pady=(10, 2))
+        self.analyst_every = ctk.CTkOptionMenu(coaching, values=list(ANALYST_EVERY), width=280)
+        self.analyst_every.set(
+            next((k for k, v in ANALYST_EVERY.items() if v == cfg.analyst.every_seconds), "Every 40 seconds")
+        )
+        self.analyst_every.grid(row=r, column=1, sticky="e", pady=(10, 2))
+        r += 1
+        ctk.CTkLabel(
+            coaching,
+            text="The analyst looks at the last 30 seconds of screenshots together before anything is said.\n"
+            "Each look is a small extra request to Google, so more often costs a bit more.",
             font=_font(11),
             text_color=COLORS["info"],
             justify="left",
@@ -781,6 +854,33 @@ class SettingsWindow(_Dialog):
             justify="left",
         ).grid(row=r, column=0, columnspan=2, sticky="w")
 
+        # Learning
+        r = 0
+        self.learn = ctk.CTkSwitch(learning, text="Learn from my reactions and how I play")
+        if cfg.learning.enabled:
+            self.learn.select()
+        self.learn.grid(row=r, column=0, columnspan=2, sticky="w", pady=(10, 2))
+        r += 1
+        ctk.CTkLabel(
+            learning,
+            text="It saves short notes when you react to what it says, when you press Good call or Not useful,\n"
+            "and when you tell it how you play. It reads them at the start of every session.",
+            font=_font(11),
+            text_color=COLORS["info"],
+            justify="left",
+        ).grid(row=r, column=0, columnspan=2, sticky="w")
+        r += 1
+        ctk.CTkLabel(learning, text="What it has learned so far", font=_font(13, "bold")).grid(
+            row=r, column=0, sticky="w", pady=(16, 2)
+        )
+        ctk.CTkButton(
+            learning, text="Forget everything", width=140, fg_color="#7f1d1d", hover_color="#991b1b", command=self._forget
+        ).grid(row=r, column=1, sticky="e", pady=(16, 2))
+        r += 1
+        self.notes_box = ctk.CTkTextbox(learning, height=330, wrap="word")
+        self.notes_box.grid(row=r, column=0, columnspan=2, sticky="nsew")
+        self._show_notes()
+
         # footer
         foot = ctk.CTkFrame(self, fg_color="transparent")
         foot.grid(row=1, column=0, sticky="ew", padx=16, pady=12)
@@ -795,6 +895,26 @@ class SettingsWindow(_Dialog):
             self.error.configure(text="Changes apply the next time you press Start.", text_color=COLORS["info"])
         if focus_key:
             self.after(250, self.key_entry.focus_set)
+
+    def _show_notes(self) -> None:
+        notes = self.app.notebook.notes
+        self.notes_box.configure(state="normal")
+        self.notes_box.delete("1.0", "end")
+        if not notes:
+            self.notes_box.insert("end", "Nothing yet. Play a match and react to what it says.")
+        for kind, title in KIND_TITLES.items():
+            items = [n for n in notes if n["kind"] == kind]
+            if items:
+                self.notes_box.insert("end", title + "\n")
+                for n in items:
+                    self.notes_box.insert("end", f"  - {n['text']}  ({n.get('at', '')})\n")
+                self.notes_box.insert("end", "\n")
+        self.notes_box.configure(state="disabled")
+
+    def _forget(self) -> None:
+        if messagebox.askyesno("Pitchside", "Forget everything it has learned about you?", parent=self):
+            self.app.notebook.forget_all()
+            self._show_notes()
 
     def _toggle_key(self) -> None:
         self.key_entry.configure(show="" if self.show_key.get() else "•")
@@ -821,6 +941,13 @@ class SettingsWindow(_Dialog):
         if self.tips.get() in TIP_CHOICES:
             cfg.stream.tips_every_seconds = float(TIP_CHOICES[self.tips.get()])
         cfg.stream.talk_on_pause = bool(self.talk_pause.get())
+        analyst_model = ANALYST_CHOICES.get(self.analyst.get(), "gemini-3.6-flash")
+        cfg.analyst.enabled = bool(analyst_model)
+        if analyst_model:
+            cfg.analyst.model = analyst_model
+        cfg.analyst.every_seconds = float(ANALYST_EVERY.get(self.analyst_every.get(), 40))
+        cfg.learning.enabled = bool(self.learn.get())
+        self.app.notebook.enabled = cfg.learning.enabled
         cfg.audio.mic_filter = FILTER_CHOICES.get(self.filter.get(), "strong")
         cfg.audio.allow_interrupt = bool(self.interrupt.get())
         cfg.capture.monitor = ["Main monitor", "Monitor 2", "Monitor 3", "Monitor 4"].index(self.monitor.get())

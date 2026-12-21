@@ -1,3 +1,3 @@
 """pitchside: a voice buddy that watches you play FIFA 19 and chats with you."""
 
-__version__ = "0.3.1"
+__version__ = "0.4.0"

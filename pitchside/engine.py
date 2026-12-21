@@ -9,6 +9,7 @@ engine.stop(). Messages are tuples:
     ("image", jpeg, label)    what the AI was just shown (or, when testing, the screen)
     ("capture", backend, None)
     ("names", ai_name, user_name)   you renamed the AI or yourself by voice
+    ("analysis", summary, phase)    the match analyst's latest read of play
     ("metrics", Metrics, None) only when testing detection
 """
 
@@ -98,6 +99,7 @@ class Engine:
         client=None,
         audio_factory=default_audio,
         capture_factory=CaptureThread,
+        notebook=None,
     ):
         self.cfg = cfg
         self.watch_only = watch_only
@@ -113,6 +115,8 @@ class Engine:
         self.mic = None
         self.speaker = None
         self.capture = None
+        self.notebook = notebook
+        self._buddy = None
 
     # -- called from the window ----------------------------------------------
     def start(self) -> None:
@@ -138,6 +142,18 @@ class Engine:
 
     def mic_level(self) -> float:
         return float(getattr(self.mic, "level", 0.0) or 0.0)
+
+    def feedback(self, comment: str, liked: bool) -> None:
+        """Good call / Not useful from the window."""
+        loop, buddy = self._loop, self._buddy
+        if loop is not None and buddy is not None and self.running:
+            try:
+                loop.call_soon_threadsafe(buddy.feedback, comment, liked)
+                return
+            except RuntimeError:
+                pass
+        if self.notebook is not None and comment:
+            self.notebook.add(f'"{comment[:160]}"', "liked" if liked else "disliked")
 
     def hearing_speech(self) -> bool:
         return bool(getattr(self.mic, "hearing_speech", True))
@@ -248,18 +264,28 @@ class Engine:
             on_state=lambda state, text: self._post("status", state, text),
             on_image=lambda jpeg, label: self._post("image", jpeg, label),
             on_names=lambda name, user_name: self._post("names", name, user_name),
+            on_analysis=lambda a: self._post("analysis", a.short(), a.phase_now),
+            notebook=self.notebook,
         )
+        self._buddy = buddy
         buddy.client()  # fails here if there's no API key
         sink["event"] = buddy.push_event
         self.speaker.start()
         self.mic.start()
         run = asyncio.create_task(buddy.run_forever())
         stopper = asyncio.create_task(self._stop.wait())
-        done, _ = await asyncio.wait({run, stopper}, return_when=asyncio.FIRST_COMPLETED)
-        if run in done:
-            stopper.cancel()
-            run.result()  # raises the error that ended the session
-            return
-        run.cancel()
-        await asyncio.gather(run, return_exceptions=True)
+        try:
+            done, _ = await asyncio.wait({run, stopper}, return_when=asyncio.FIRST_COMPLETED)
+            if run in done:
+                stopper.cancel()
+                run.result()  # raises the error that ended the session
+                return
+            run.cancel()
+            await asyncio.gather(run, return_exceptions=True)
+        finally:
+            try:
+                buddy.session_notes()
+            except Exception:
+                log.exception("saving session notes")
+            self._buddy = None
 

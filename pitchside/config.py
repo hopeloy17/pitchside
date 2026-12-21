@@ -57,8 +57,8 @@ class StreamConfig:
     # Seconds between "background" frames sent to the AI so it keeps up with
     # the match. Lower = more aware but more expensive. Never below 1.0.
     ambient_every_seconds: float = 2.0
-    # Every N seconds the AI looks back over play and gives one tip, but only
-    # if it has spotted a clear pattern. 0 = no tips unless you ask.
+    # At most one unprompted tip or look-back this often, and only when the
+    # match analyst is confident about what happened. 0 = only when you ask.
     tips_every_seconds: float = 120.0
     # Give a quick review when you pause the game.
     talk_on_pause: bool = False
@@ -90,6 +90,26 @@ class EventsConfig:
 
 
 @dataclass
+class AnalystConfig:
+    # A second Gemini model that studies the last half minute of play before
+    # anything is said about it. Off = the voice only has its own snapshots.
+    enabled: bool = True
+    # "gemini-3.6-flash" (smart) or "gemini-3.5-flash-lite" (cheaper).
+    model: str = "gemini-3.6-flash"
+    # How often it studies play. Each look costs a little, like a short request.
+    every_seconds: float = 40.0
+    # How far back each look goes, and how many screenshots it uses.
+    span_seconds: float = 30.0
+    frames: int = 10
+
+
+@dataclass
+class LearningConfig:
+    # Remember what you liked, what annoyed you, and how you play, for next time.
+    enabled: bool = True
+
+
+@dataclass
 class AudioConfig:
     # Device number or part of its name; run `python -m pitchside devices`.
     # Leave empty for the Windows default.
@@ -112,6 +132,8 @@ class Config:
     stream: StreamConfig = field(default_factory=StreamConfig)
     events: EventsConfig = field(default_factory=EventsConfig)
     audio: AudioConfig = field(default_factory=AudioConfig)
+    analyst: AnalystConfig = field(default_factory=AnalystConfig)
+    learning: LearningConfig = field(default_factory=LearningConfig)
 
     def api_key(self) -> str:
         return (
@@ -168,6 +190,10 @@ def validate(cfg: Config) -> None:
         raise ConfigError("[stream] tips_every_seconds can't be negative (use 0 for off)")
     if cfg.audio.mic_filter not in ("strong", "normal", "off"):
         raise ConfigError('[audio] mic_filter must be "strong", "normal" or "off"')
+    if cfg.analyst.every_seconds < 15:
+        raise ConfigError("[analyst] every_seconds should be at least 15")
+    if not 3 <= cfg.analyst.frames <= 20:
+        raise ConfigError("[analyst] frames must be between 3 and 20")
     if cfg.ai.style not in ("hype", "calm"):
         raise ConfigError('[ai] style must be "hype" or "calm"')
     if cfg.ai.controller not in ("xbox", "playstation"):

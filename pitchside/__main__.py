@@ -119,7 +119,10 @@ def cmd_run(args) -> None:
             "[pitchside] No Gemini API key found. Set the GEMINI_API_KEY environment "
             "variable (see the README), or put api_key in config.toml."
         )
-    engine = Engine(cfg)
+    from .learning import Notebook
+
+    notebook = Notebook(Path(args.config).resolve().parent / "learned.json", enabled=cfg.learning.enabled)
+    engine = Engine(cfg, notebook=notebook)
     engine.start()
     exit_code = 0
     try:
@@ -144,6 +147,8 @@ def cmd_run(args) -> None:
                 print(f"[pitchside] names saved: it's called {a}" + (f", and it calls you {b}" if b else ""))
             elif kind == "capture":
                 print(f"[pitchside] watching the screen with {a}")
+            elif kind == "analysis":
+                print(f"[analyst] {a}")
     except KeyboardInterrupt:
         print("\n[pitchside] bye!")
         engine.stop()

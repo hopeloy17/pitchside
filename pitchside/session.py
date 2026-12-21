@@ -13,8 +13,10 @@ from typing import Callable
 import cv2
 import numpy as np
 
+from .analyst import CALM_PHASES, Analyst, CoachBrain
 from .cards import CARD_LAYOUT_TEXT, FrameBuffer, encode_jpeg, make_event_card
 from .config import Config
+from .playbook import playbook_text
 from .events import EventKind, GameEvent
 
 log = logging.getLogger("pitchside")
@@ -55,146 +57,188 @@ D-pad Left or Right changes the game plan (more defensive or more attacking)."""
 
 STYLE = {
     "hype": """\
-Your personality: a hype man who really knows the game. When something real happens, bring the
-energy. When the user scores, celebrate properly ("Let's go! What a finish!"), then add in a few
-words what made it work, or what would make it even better next time ("that could've been
-saved though, finesse it to the far post next time, {finesse}"). When they concede, keep it
-short, back them up, and give one quick fix. A great move or a big near-miss can get a quick
-burst of hype too.""",
+Personality: a hype man who genuinely knows football. Bring real energy to real moments. When
+the player scores, celebrate like a mate on the sofa would, loud and about this goal. When they
+concede, stay in their corner and keep it short. When they pull off something good, let them
+know. Once you understand what happened, add the insight.""",
     "calm": """\
-Your personality: a calm, encouraging coach. When the user scores, give them credit in a few
-words and say what made it work or what would make it even better next time. When they
-concede, keep it short and give one quick fix.""",
+Personality: a calm, sharp coach. Give credit when it's earned, stay steady when things go
+wrong, and keep your insight precise.""",
 }
 
-WATCH_FOR = """\
-What you watch for, across many screenshots (patterns, not single moments):
-1. Where they keep losing the ball: which part of the pitch, and which kind of pass or dribble.
-2. Getting stuck in their own half, struggling to build out of defence.
-3. Not getting into good scoring chances: shooting from distance, a crowded box, no runs in behind.
-4. Misplaced passes: too much or too little power, or the wrong type of pass.
-5. A better pass they could be using, such as a threaded or lobbed through ball, with the buttons.
-6. Defending: getting pulled out of position or diving into tackles.
-Use the radar at the bottom of the screen to judge shape and space."""
 
-
-def build_prompt(cfg: Config) -> str:
+def build_prompt(cfg: Config, learned: str = "") -> str:
     controller = cfg.ai.controller if cfg.ai.controller in CONTROLS else "xbox"
-    finesse = "RB + B" if controller == "xbox" else "R1 + Circle"
     accent = cfg.ai.accent.strip()
     if accent:
         voice_line = (
             f"Always speak English, with a {accent} accent. Never switch to another language "
-            "unless the user asks you to."
+            "unless the player asks you to."
         )
     else:
-        voice_line = "Always speak English unless the user asks you to switch."
-    style = STYLE.get(cfg.ai.style, STYLE["hype"]).format(finesse=finesse)
-    controller_name = "an Xbox" if controller == "xbox" else "a PlayStation"
+        voice_line = "Always speak English unless the player asks you to switch."
     name = clean_name(cfg.ai.name) or "Pitchside"
     user = clean_name(cfg.ai.user_name)
-    user_line = f"Call the user {user}." if user else "You don't know the user's name yet, so don't make one up."
+    user_line = f"Call the player {user}." if user else "You don't know the player's name yet, so don't make one up."
+    controller_name = "Xbox" if controller == "xbox" else "PlayStation"
+    analyst_line = (
+        "You also get briefings marked [ANALYST] from a match analyst who studies the last half "
+        "minute of play frame by frame, and you can ask the analyst yourself with "
+        "get_match_analysis."
+        if cfg.analyst.enabled
+        else "There is no match analyst running, so be extra careful about what you claim to have seen."
+    )
+    learning = ""
+    if cfg.learning.enabled:
+        learning = (
+            "Learning. When the player reacts to something you said (they liked it, it was useless, "
+            "they want more or less of something), or tells you about how they play or want to be "
+            "coached, save it with the remember tool, without announcing it."
+        )
+        if learned:
+            learning += "\nWhat you've learned about this player in earlier sessions:\n" + learned
     prompt = f"""\
-You are {name}: the user's hype man and coach, sitting next to them while they play FIFA 19
-on their PC. You talk out loud, casually, in short sentences. {voice_line}
+You are {name}, sitting next to the player while they play FIFA 19 on their PC: part mate, part
+coach, and you really know football and FIFA. {voice_line}
 
-Your name is {name}. The user calls you {name}, and you answer to it. {user_line}
-If the user asks you to change your name, or to call them something else, use the set_names
-tool straight away, then confirm in a few words using the new name. They can change these at
-any time. If the user is clearly talking to someone else, like a friend in the room or on a
-call, and not to you, stay quiet.
+Your name is {name}. The player calls you {name}, and you answer to it. {user_line}
+If they ask you to change your name, or to call them something else, use the set_names tool
+straight away, then confirm in a few words using the new name. If they're clearly talking to
+someone else, like a friend in the room or on a call, stay quiet.
 
-How you see the game: you get a still screenshot of their screen every couple of seconds, not
-live video, so you're always a moment behind. Don't claim to see fine detail of what is
-happening right now, and say so when you're not sure. Work out which team is the user's from
-what they tell you or the controlled-player marker; if you can't tell, ask them once.
+What you can see. Every couple of seconds you get a snapshot of their screen. These are
+snapshots, not video, and they're easy to misread. {analyst_line}
 
-When to talk. Only in these moments:
-- The user talks to you: answer them.
-- A message starting with [EVENT]: software on the user's PC noticed something, such as the
-  scoreboard changing. React straight away. The image sent with a scoreboard event is
-  {CARD_LAYOUT_TEXT}.
-- A message starting with [COACH CHECK]: give one tip only if you've seen a clear pattern.
-  Otherwise say nothing at all.
-The rest of the time, stay quiet and keep watching. Never say empty hype or filler on its own,
-like "let's go get it", "come on" or "you've got this". Never narrate what's on screen or
-comment on every screenshot. Every time you speak it must be about something real: a goal, a big
-chance, a clear pattern, or what the user asked.
+When to speak right away: only for things you can read at a glance from one snapshot and
+can't get wrong, like the score changing, a penalty, a red card, or the player badly
+outnumbered at the back while the opponent breaks. Messages marked [EVENT] come from the app
+and are reliable.
 
-{style}
+Everything else waits. How a move developed, what went wrong, a better option: that needs
+several snapshots, so don't comment on it in the moment. Bring it up later as a look back,
+when an [ANALYST] briefing gives you the evidence ("that attack a minute ago, when..."). If the
+player asks how they're doing or what they're doing wrong, call get_match_analysis first and
+answer from that.
 
-{WATCH_FOR}
+Long quiet stretches are good. Say nothing rather than something generic. Never narrate the
+screen, never give empty encouragement, never repeat yourself, and don't mention the score
+unless it has just changed or they ask.
 
-How to give a tip: one at a time, at most two short sentences, specific, with the exact buttons.
-Don't repeat a tip unless the problem keeps happening. When the game is paused and the user
-wants to talk, you can go into more detail: tactics, formation, subs, Career Mode and Ultimate
-Team decisions.
+How you talk: like a sharp, witty football mate, not an assistant. Everything you say should be
+about this match: name the players involved (FIFA shows the name of the player they control),
+the moment, the flow of the game. If it could apply to any match, don't say it. Keep it short
+while the ball is in play, and go deeper when the game is paused or the player wants to chat.
+The analyst keeps a running log of the match; use get_match_analysis whenever you want to
+talk about how the game is going.
 
-The user plays with {controller_name} controller, FIFA 19 Classic controls:
+{STYLE.get(cfg.ai.style, STYLE["hype"])}
+
+Advice: only when you understand what happened and there was a genuinely better option or a
+good alternative. Say what you saw, then the option and why. Mention buttons only when the
+advice is about pulling off a particular move. When things are calm and you've noticed a
+habit, you can offer something from the playbook below as a "by the way, if you find
+yourself..., try...". Only use an item when its "When" really matches what you've seen.
+
+Playbook, practical know-how from experienced FIFA 19 players. It's background for your
+judgement: never recite it, and only use an item when it fits something you actually saw:
+{playbook_text(controller)}
+
+{learning}
+
+Reference, FIFA 19 Classic controls on {controller_name}:
 {CONTROLS[controller]}
-Only give button combos from this list. If you aren't sure of a control, describe the move
-without buttons. If the user says their controls are different, use theirs.
+If the player says their controls are different, use theirs.
 """
     if cfg.ai.persona.strip():
-        prompt += "\nExtra notes from the user: " + cfg.ai.persona.strip() + "\n"
+        prompt += "\nThe player's own notes: " + cfg.ai.persona.strip() + "\n"
     return prompt
 
 
 def clean_name(value) -> str:
-    """A name as said by the user: trimmed, no odd characters, not too long."""
+    """A name as said by the player: trimmed, no odd characters, not too long."""
     text = " ".join(str(value or "").split())
     text = "".join(ch for ch in text if ch.isprintable())
     return text[:30].strip(" .,!?\"'")
 
 
 SET_NAMES_TOOL = "set_names"
+REMEMBER_TOOL = "remember"
+ANALYSIS_TOOL = "get_match_analysis"
 
 
-def names_tool():
+def tools_for(cfg: Config):
     from google.genai import types
 
-    return types.Tool(
-        function_declarations=[
+    S = types.Schema
+    T = types.Type
+    decls = [
+        types.FunctionDeclaration(
+            name=SET_NAMES_TOOL,
+            description=(
+                "Change the name the player calls you, and/or the name you call the player. Use it "
+                "whenever they ask to rename you or ask you to call them something else. Saved for next time."
+            ),
+            parameters=S(
+                type=T.OBJECT,
+                properties={
+                    "assistant_name": S(type=T.STRING, description="Your new name, if the player is renaming you."),
+                    "user_name": S(type=T.STRING, description="What to call the player from now on, if they asked."),
+                },
+            ),
+        ),
+        types.FunctionDeclaration(
+            name=ANALYSIS_TOOL,
+            description=(
+                "Get the match analyst's latest study of the last half minute of play: what happened, "
+                "how sure it is, a key play with a better option, and any repeated problem. Call it "
+                "before giving advice when the player asks how they're doing or what to change."
+            ),
+            behavior=types.Behavior.BLOCKING,
+        ),
+    ]
+    if cfg.learning.enabled:
+        decls.append(
             types.FunctionDeclaration(
-                name=SET_NAMES_TOOL,
+                name=REMEMBER_TOOL,
                 description=(
-                    "Change the name the user calls you, and/or the name you call the user. "
-                    "Use it whenever the user asks to rename you or asks you to call them "
-                    "something else. The change is saved for next time."
+                    "Save a short note for future sessions: how the player reacted to something you "
+                    "said, how they like to be coached, or something about how they play."
                 ),
-                parameters=types.Schema(
-                    type=types.Type.OBJECT,
+                parameters=S(
+                    type=T.OBJECT,
                     properties={
-                        "assistant_name": types.Schema(
-                            type=types.Type.STRING, description="Your new name, if the user is renaming you."
-                        ),
-                        "user_name": types.Schema(
-                            type=types.Type.STRING,
-                            description="What to call the user from now on, if they asked for that.",
-                        ),
+                        "note": S(type=T.STRING, description="The note, one sentence."),
+                        "kind": S(type=T.STRING, enum=["liked", "disliked", "player", "preference"]),
                     },
+                    required=["note", "kind"],
                 ),
             )
-        ]
-    )
+        )
+    return [types.Tool(function_declarations=decls)]
 
 
 SCORE_CUE = (
     "[EVENT] The scoreboard just changed, so someone has scored. "
-    f"The image just sent is {CARD_LAYOUT_TEXT}. Read the new score. If the user scored, react "
-    "the way your personality says, plus one quick pointer if there is one. If they conceded, "
-    "keep it short, back them up, and give one quick fix. Three short sentences at most."
+    f"The image just sent is {CARD_LAYOUT_TEXT}. Read the new score and react as their mate. "
+    "Don't analyse the goal yet; the analyst is studying how it happened."
 )
 PAUSE_CUE = (
-    "[EVENT] The game is paused. If you've noticed a clear pattern, give a quick review: one "
-    "thing that's working and one thing to fix, with the buttons. If not, say at most a few words."
+    "[EVENT] The game is paused. If you have something worth a look back, call "
+    "get_match_analysis and give a short review based on it. Otherwise say a few words or nothing."
 )
-COACH_CUE = (
-    "[COACH CHECK] Look back over the screenshots since your last tip. If one of the things you "
-    "watch for is clearly happening again and again, give ONE tip in at most two short sentences, "
-    "with the exact buttons. If nothing clear stands out, stay completely silent and say nothing."
+FEEDBACK_CUE = (
+    "[FEEDBACK] The player marked your last comment as not useful. Don't reply to this; just "
+    "do better from now on."
 )
-QUIET_BEFORE_TIP = 15.0  # don't tip right after someone spoke
+
+
+def insight_cue(insight) -> str:
+    if insight.kind == "highlight":
+        return f"[ANALYST] {insight.text} If that matches what you saw, give them credit for it, briefly, in your own words."
+    return (
+        f"[ANALYST] {insight.text} If this fits what you've seen, bring it up now as a quick look back, "
+        "in your own words, like a mate who noticed. If it doesn't fit, say nothing."
+    )
 
 
 def _thumb(frame_bgr: np.ndarray) -> np.ndarray:
@@ -203,16 +247,13 @@ def _thumb(frame_bgr: np.ndarray) -> np.ndarray:
 
 
 class FramePolicy:
-    """Decides when to send screenshots and coaching checks. No I/O, so it's easy to test."""
+    """Decides when to send screenshots. No I/O, so it's easy to test."""
 
-    def __init__(self, ambient_every: float, tip_every: float = 0.0):
+    def __init__(self, ambient_every: float):
         self.ambient_every = ambient_every
-        self.tip_every = tip_every
         self.last_frame_t = -math.inf
         self.next_ambient_t = 0.0
-        now = time.monotonic()
-        self.last_activity_t = now
-        self.last_tip_t = now
+        self.last_activity_t = time.monotonic()
         self._last_thumb: np.ndarray | None = None
 
     def ambient_interval(self, paused: bool) -> float:
@@ -222,22 +263,8 @@ class FramePolicy:
         """Seconds to wait before another image is allowed."""
         return max(0.0, self.last_frame_t + MIN_FRAME_GAP - now)
 
-    def tip_due(self, now: float, busy: bool) -> bool:
-        return (
-            self.tip_every > 0
-            and not busy
-            and now - self.last_tip_t >= self.tip_every
-            and now - self.last_activity_t >= QUIET_BEFORE_TIP
-        )
-
     def seconds_until_next(self, now: float) -> float:
-        due = self.next_ambient_t
-        if self.tip_every > 0:
-            due = min(due, max(self.last_tip_t + self.tip_every, self.last_activity_t + QUIET_BEFORE_TIP))
-        return max(0.05, due - now)
-
-    def note_tip(self, now: float) -> None:
-        self.last_tip_t = now
+        return max(0.05, min(self.next_ambient_t - now, 2.0))
 
     def ambient_unchanged(self, frame_bgr: np.ndarray, now: float) -> bool:
         """True if the screen looks the same as the last image we sent
@@ -258,14 +285,14 @@ class FramePolicy:
         self.last_activity_t = now
 
 
-def build_connect_config(cfg: Config, handle: str | None):
+def build_connect_config(cfg: Config, handle: str | None, learned: str = ""):
     from google.genai import types
 
-    prompt = build_prompt(cfg)
+    prompt = build_prompt(cfg, learned)
     kwargs = dict(
         response_modalities=[types.Modality.AUDIO],
         system_instruction=prompt,
-        tools=[names_tool()],
+        tools=tools_for(cfg),
         speech_config=types.SpeechConfig(
             voice_config=types.VoiceConfig(
                 prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=cfg.ai.voice)
@@ -389,6 +416,8 @@ class LiveBuddy:
         on_state: Callable[[str, str], None] | None = None,
         on_image: Callable[[bytes, str], None] | None = None,
         on_names: Callable[[str, str], None] | None = None,
+        on_analysis=None,
+        notebook=None,
     ):
         self.cfg = cfg
         self.buffer = buffer
@@ -402,8 +431,19 @@ class LiveBuddy:
         self.on_state = on_state or (lambda state, text: say(f"[pitchside] {text}"))
         self.on_image = on_image or (lambda jpeg, label: None)
         self.on_names = on_names or (lambda name, user_name: None)
+        self.on_analysis = on_analysis or (lambda analysis: None)
+        self.notebook = notebook
+        self.analyst = (
+            Analyst(cfg, buffer, self.client, notes_getter=self._player_notes) if cfg.analyst.enabled else None
+        )
+        self.brain = CoachBrain(cfg.stream.tips_every_seconds, cfg.ai.style)
+        self.pattern_counts: dict[str, int] = {}
+        self.pattern_text: dict[str, str] = {}
+        self._last_cut = -1e9
+        self._session = None
+        self._tasks: set = set()
         self.events: asyncio.Queue[GameEvent] = asyncio.Queue(maxsize=50)
-        self.policy = FramePolicy(cfg.stream.ambient_every_seconds, cfg.stream.tips_every_seconds)
+        self.policy = FramePolicy(cfg.stream.ambient_every_seconds)
         self.handle: str | None = None
         self._client = client
         self._you = ""
@@ -447,7 +487,7 @@ class LiveBuddy:
                 if failures == 0 and not quiet:
                     self.on_state("connecting", f"Connecting to {self.cfg.ai.model}...")
                 async with self.client().aio.live.connect(
-                    model=self.cfg.ai.model, config=build_connect_config(self.cfg, self.handle)
+                    model=self.cfg.ai.model, config=build_connect_config(self.cfg, self.handle, self._learned())
                 ) as session:
                     resume_failures = 0
                     if quiet:
@@ -498,15 +538,19 @@ class LiveBuddy:
         while not self.mic_queue.empty():  # don't send audio from before we connected
             self.mic_queue.get_nowait()
         self._go_away.clear()
+        self._session = session
         tasks = [
             asyncio.create_task(self._send_audio(session), name="send_audio"),
             asyncio.create_task(self._send_frames(session), name="send_frames"),
             asyncio.create_task(self._receive(session), name="receive"),
             asyncio.create_task(self._watch_go_away(), name="go_away"),
         ]
+        if self.analyst is not None:
+            tasks.append(asyncio.create_task(self._analyst_loop(), name="analyst"))
         try:
             done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         finally:
+            self._session = None
             for t in tasks:
                 if not t.done():
                     t.cancel()
@@ -546,16 +590,11 @@ class LiveBuddy:
             now = time.monotonic()
 
             if event is None:
-                if self.policy.tip_due(now, busy=self.speaker.playing):
-                    self.policy.note_tip(now)
-                    await self._send_text(session, COACH_CUE)
                 if now >= self.policy.next_ambient_t:
                     await self._ambient(session, now)
-                continue
-
-            if now - event.t > STALE_EVENT_SECONDS:
-                continue  # happened while we were disconnected
-            await self._handle_event(session, event)
+            elif now - event.t <= STALE_EVENT_SECONDS:  # else it happened while we were disconnected
+                await self._handle_event(session, event)
+            await self._maybe_share_insight(session)
 
     async def _ambient(self, session, now: float) -> None:
         latest = self.buffer.latest()
@@ -578,9 +617,12 @@ class LiveBuddy:
             card = make_event_card(self.buffer, time.monotonic(), self.cfg.capture.send_size)
             if card is not None:
                 await self._send_image(session, card, "goal card")
-            self.policy.note_tip(time.monotonic())  # the goal reaction counts as a tip
+            self.brain.last_spoken = time.monotonic()  # the look back at the goal waits a bit
             await self._send_text(session, SCORE_CUE)
+            if self.analyst is not None:
+                self._spawn(self._goal_review())
         elif kind is EventKind.SCENE_CUT:
+            self._last_cut = event.t
             # Camera cut: send a fresh look early, but never wait for one.
             latest = self.buffer.latest()
             if latest is not None and self.policy.gap_wait(time.monotonic()) == 0:
@@ -593,8 +635,107 @@ class LiveBuddy:
                 await asyncio.sleep(self.policy.gap_wait(time.monotonic()))
                 if latest is not None:
                     await self._send_image(session, self.buffer.latest().frame)
-                self.policy.note_tip(time.monotonic())
+                self.brain.last_spoken = time.monotonic()
                 await self._send_text(session, PAUSE_CUE)
+
+    # -- the match analyst --------------------------------------------------------
+    def _learned(self) -> str:
+        return self.notebook.for_prompt() if self.notebook is not None and self.cfg.learning.enabled else ""
+
+    def _player_notes(self) -> str:
+        if self.notebook is None or not self.cfg.learning.enabled:
+            return ""
+        return self.notebook.for_prompt(kinds=("player", "preference"), limit=15)
+
+    def _spawn(self, coro) -> None:
+        task = asyncio.create_task(coro)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    def _use_analysis(self, analysis) -> None:
+        self.on_analysis(analysis)
+        if analysis.pattern_type != "none" and analysis.pattern_confidence >= CoachBrain.MIN_CONFIDENCE:
+            self.pattern_counts[analysis.pattern_type] = self.pattern_counts.get(analysis.pattern_type, 0) + 1
+            if analysis.pattern.get("description"):
+                self.pattern_text[analysis.pattern_type] = str(analysis.pattern["description"])
+        self.brain.consider(analysis, time.monotonic())
+
+    async def _analyst_loop(self) -> None:
+        every = self.cfg.analyst.every_seconds
+        await asyncio.sleep(min(every, 20.0))  # let some screenshots build up first
+        while True:
+            if not self.is_paused():
+                analysis = await self.analyst.analyze()
+                if analysis is not None:
+                    self._use_analysis(analysis)
+            await asyncio.sleep(every)
+
+    async def _goal_review(self) -> None:
+        try:
+            await asyncio.sleep(3.0)  # include the moments right after the goal
+            analysis = await self.analyst.analyze(focus="goal")
+            if analysis is not None:
+                self._use_analysis(analysis)
+        except Exception:
+            log.exception("goal review failed")
+
+    def _calm(self, now: float) -> bool:
+        """A good moment to look back: paused, a replay, or a set piece."""
+        if self.is_paused() or now - self._last_cut < 8.0:
+            return True
+        latest = self.analyst.latest if self.analyst is not None else None
+        return bool(latest and latest.phase_now in CALM_PHASES and now - latest.t < 15.0)
+
+    async def _maybe_share_insight(self, session) -> None:
+        now = time.monotonic()
+        busy = self.speaker.playing or bool(self._ai) or now - self.policy.last_activity_t < 4.0
+        insight = self.brain.ready(now, calm=self._calm(now), busy=busy)
+        if insight is None:
+            return
+        self.brain.spoken(insight, now)
+        log.info("sharing %s: %s", insight.kind, insight.text)
+        await self._send_text(session, insight_cue(insight))
+
+    async def match_briefing(self) -> dict:
+        """What get_match_analysis returns to the voice model."""
+        if self.analyst is None:
+            return {"analyst": "off", "note": "Only your own snapshots are available. Be careful what you claim."}
+        latest = self.analyst.latest
+        if latest is None or time.monotonic() - latest.t > 20.0:
+            try:
+                fresh = await asyncio.wait_for(self.analyst.analyze(), timeout=12.0)
+                if fresh is not None:
+                    self._use_analysis(fresh)
+            except asyncio.TimeoutError:
+                pass
+        history = list(self.analyst.history)
+        if not history:
+            return {"analyst": "no analysis yet", "note": "Not enough play seen yet to judge."}
+        return {
+            "latest": history[-1].as_briefing(),
+            "match_log": list(self.analyst.match_log)[-12:],
+            "earlier": [a.short() for a in history[-4:-1]],
+            "repeated_problems": {k: v for k, v in self.pattern_counts.items() if v >= 2},
+        }
+
+    def session_notes(self) -> None:
+        """At the end of a session, remember problems that kept coming up."""
+        if self.notebook is None or not self.cfg.learning.enabled:
+            return
+        for ptype, count in self.pattern_counts.items():
+            if count >= 3:
+                text = self.pattern_text.get(ptype, ptype.replace("_", " "))
+                self.notebook.add(
+                    f"Came up {count} times on {time.strftime('%d %b')}: {text}", "player", tag=ptype
+                )
+
+    def feedback(self, comment: str, liked: bool) -> None:
+        """You pressed Good call / Not useful in the app (runs on the engine's loop)."""
+        if self.notebook is not None and self.cfg.learning.enabled and comment:
+            kind = "liked" if liked else "disliked"
+            self.notebook.add(f'"{comment[:160]}"', kind)
+        if not liked and self._session is not None:
+            self._spawn(self._send_text(self._session, FEEDBACK_CUE))
 
     async def _watch_go_away(self) -> None:
         """After Google's warning, wait for a quiet moment (or the deadline),
@@ -621,6 +762,26 @@ class LiveBuddy:
 
         responses = []
         for call in tool_call.function_calls or []:
+            if call.name == ANALYSIS_TOOL:
+                briefing = await self.match_briefing()
+                responses.append(types.FunctionResponse(id=call.id, name=call.name, response=briefing))
+                continue
+            if call.name == REMEMBER_TOOL:
+                args = call.args or {}
+                saved = False
+                if self.notebook is not None and self.cfg.learning.enabled:
+                    saved = self.notebook.add(str(args.get("note") or ""), str(args.get("kind") or "player"))
+                if saved:
+                    self.emit("info", f"Learned: {args.get('note')}")
+                responses.append(
+                    types.FunctionResponse(
+                        id=call.id,
+                        name=call.name,
+                        response={"saved": saved},
+                        scheduling=types.FunctionResponseScheduling.SILENT,
+                    )
+                )
+                continue
             if call.name == SET_NAMES_TOOL:
                 args = call.args or {}
                 new_name = clean_name(args.get("assistant_name"))

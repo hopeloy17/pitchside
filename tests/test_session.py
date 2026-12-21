@@ -202,21 +202,6 @@ def test_policy_skips_unchanged_screens_and_respects_gap():
     assert policy.next_ambient_t == pytest.approx(210.0)
 
 
-def test_policy_tips_wait_for_the_interval_and_a_quiet_moment():
-    policy = FramePolicy(ambient_every=2.0, tip_every=120.0)
-    policy.last_tip_t = 0.0
-    policy.note_activity(0.0)
-    assert not policy.tip_due(60.0, busy=False)
-    assert policy.tip_due(121.0, busy=False)
-    assert not policy.tip_due(121.0, busy=True)  # it's talking
-    policy.note_activity(115.0)  # you just spoke
-    assert not policy.tip_due(121.0, busy=False)
-    assert policy.tip_due(131.0, busy=False)
-    policy.note_tip(131.0)
-    assert not policy.tip_due(200.0, busy=False)
-    assert not FramePolicy(2.0, 0.0).tip_due(1e9, busy=False)  # tips off
-
-
 def test_fatal_errors():
     class E(Exception):
         def __init__(self, code, msg):
@@ -345,20 +330,29 @@ def test_never_sends_the_unsupported_proactivity_option(cfg):
 def test_hype_coach_prompt(cfg):
     from pitchside.session import build_prompt
 
-    p = build_prompt(cfg)  # defaults: hype, Xbox, French accent
+    p = build_prompt(cfg, learned="Comments the player liked:\n- \"nice switch\"")  # hype, Xbox, French
     assert "Always speak English, with a French accent" in p
-    assert "hype man" in p and "Let's go!" in p
-    assert "let's go get it" in p  # named as filler to avoid
+    assert "hype man who genuinely knows football" in p
+    assert "Everything else waits" in p and "look back" in p  # no instant guessing
+    assert "get_match_analysis" in p and "[ANALYST]" in p
+    assert "Long quiet stretches are good" in p
+    assert "If it could apply to any match, don't say it" in p and "don't mention the score" in p
+    assert "never recite it" in p
     assert "Threaded through pass RB + Y" in p and "Driven ground pass RB + A" in p
     assert "Triangle" not in p
-    assert "[COACH CHECK]" in p and "say nothing at all" in p
+    assert "- When:" in p  # the playbook
+    assert "nice switch" in p and "remember tool" in p  # learning
+    assert "two short sentences" not in p and "at most" not in p  # no rigid scripting
     cfg.ai.controller = "playstation"
     cfg.ai.style = "calm"
     cfg.ai.accent = ""
-    p = build_prompt(cfg)
+    cfg.learning.enabled = False
+    cfg.analyst.enabled = False
+    p = build_prompt(cfg, learned="should not appear")
     assert "Threaded through pass R1 + Triangle" in p and "RB + Y" not in p
-    assert "calm, encouraging coach" in p and "Let's go!" not in p
-    assert "accent" not in p
+    assert "calm, sharp coach" in p and "hype man" not in p
+    assert "accent" not in p and "should not appear" not in p and "remember tool" not in p
+    assert "no match analyst" in p
 
 
 def test_speech_detection_settings_are_sent(cfg):
@@ -401,9 +395,10 @@ def test_names_in_prompt_and_tool_declared(cfg):
     cfg.ai.name = "Pierre"
     cfg.ai.user_name = "Boss"
     p = build_prompt(cfg)
-    assert p.startswith("You are Pierre:") and "you answer to it" in p and "Call the user Boss." in p
+    assert p.startswith("You are Pierre,") and "you answer to it" in p and "Call the player Boss." in p
     setup = str(_setup_message(build_connect_config(cfg, None)))
     assert "set_names" in setup and "assistant_name" in setup
+    assert "get_match_analysis" in setup and "BLOCKING" in setup and "remember" in setup
 
 
 def test_renaming_by_voice_saves_and_answers_the_tool_call(cfg):

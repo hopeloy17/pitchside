@@ -39,11 +39,16 @@ class BufferedFrame:
 class FrameBuffer:
     """The last few seconds of frames, shared between the capture thread and the AI sender."""
 
+    TIMELINE_EVERY = 2.5  # seconds between frames kept for the match analyst
+    TIMELINE_SECONDS = 60.0
+    TIMELINE_WIDTH = 768
+
     def __init__(self, seconds: float = 3.0, keep_every: float = 0.2):
         self.seconds = seconds
         self.keep_every = keep_every
         self._frames: deque[BufferedFrame] = deque()
         self._latest: BufferedFrame | None = None
+        self._timeline: deque[tuple[float, np.ndarray]] = deque()
         self._lock = threading.Lock()
 
     def add(self, t: float, frame_bgr: np.ndarray, score_crop: np.ndarray) -> None:
@@ -58,10 +63,27 @@ class FrameBuffer:
                 self._frames.append(item)
             while self._frames and t - self._frames[0].t > self.seconds:
                 self._frames.popleft()
+            if not self._timeline or t - self._timeline[-1][0] >= self.TIMELINE_EVERY:
+                self._timeline.append((t, resize_long_side(small, self.TIMELINE_WIDTH)))
+            while self._timeline and t - self._timeline[0][0] > self.TIMELINE_SECONDS:
+                self._timeline.popleft()
 
     def latest(self) -> BufferedFrame | None:
         with self._lock:
             return self._latest
+
+    def timeline_frames(self, span: float, count: int) -> list[tuple[float, np.ndarray]]:
+        """About `count` frames spread evenly over the last `span` seconds, oldest first."""
+        with self._lock:
+            items = list(self._timeline)
+        if not items:
+            return []
+        end = items[-1][0]
+        items = [it for it in items if end - it[0] <= span]
+        if len(items) <= count:
+            return items
+        step = (len(items) - 1) / (count - 1)
+        return [items[round(i * step)] for i in range(count)]
 
     def at(self, t: float) -> BufferedFrame | None:
         """Frame closest to time t."""
