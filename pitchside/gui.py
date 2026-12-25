@@ -21,7 +21,7 @@ import customtkinter as ctk
 from PIL import Image, ImageTk
 
 from . import __version__
-from .config import Config, ConfigError, EventsConfig, load, save, settings_path
+from .config import Config, ConfigError, load, save, settings_path
 from .engine import Engine
 from .learning import KIND_TITLES, Notebook
 from .logs import setup as setup_logging
@@ -43,11 +43,12 @@ STYLE_CHOICES = {"Hype man who knows the game": "hype", "Calm coach": "calm"}
 CONTROLLER_CHOICES = {"Xbox (A, B, X, Y, RB...)": "xbox", "PlayStation (Cross, Circle, R1...)": "playstation"}
 ACCENTS = ["French", "No particular accent", "British", "Nigerian", "American", "Spanish", "Italian", "Brazilian"]
 ANALYST_CHOICES = {
-    "Smart: Gemini 3.6 Flash (recommended)": "gemini-3.6-flash",
-    "Cheaper: Gemini 3.5 Flash-Lite": "gemini-3.5-flash-lite",
+    "Automatic (recommended)": "auto",
+    "Smart models for everything": "smart",
+    "Cheap model for everything": "cheap",
     "Off: no analyst": "",
 }
-ANALYST_EVERY = {"Every 30 seconds": 30, "Every 40 seconds": 40, "Every minute": 60}
+ANALYST_EVERY = {"At least every 30 seconds": 30, "At least every 40 seconds": 40, "At least every minute": 60}
 FILTER_CHOICES = {
     "Strong: only clear speech (recommended)": "strong",
     "Normal": "normal",
@@ -72,8 +73,10 @@ COLORS = {
     "event": "#fbbf24",
     "error": "#f87171",
     "info": "#9ca3af",
+    "notice": "#fb923c",
     "time": "#6b7280",
 }
+ANALYST_COLORS = {"watching": "#9ca3af", "limited": "#fbbf24", "offline": "#fb923c"}
 
 
 def _font(size=13, weight="normal"):
@@ -99,10 +102,6 @@ def _ago(seconds: float) -> str:
     if seconds < 60:
         return f"{int(seconds)}s ago"
     return f"{int(seconds // 60)} min ago"
-
-
-def is_calibrated(cfg: Config) -> bool:
-    return [round(v, 4) for v in cfg.events.score_box] != [round(v, 4) for v in EventsConfig().score_box]
 
 
 class PitchsideApp(ctk.CTk):
@@ -231,7 +230,7 @@ class PitchsideApp(ctk.CTk):
         holder.pack_propagate(False)
         self.preview = ctk.CTkLabel(
             holder,
-            text="Nothing yet.\nPress Start, or Test detection to check\nthat Pitchside can see FIFA.",
+            text="Nothing yet.\nPress Start during a match, or Test detection\nto check that Pitchside can see FIFA.",
             fg_color="transparent",
             text_color=COLORS["info"],
         )
@@ -272,7 +271,12 @@ class PitchsideApp(ctk.CTk):
         top = ctk.CTkFrame(right, fg_color="transparent")
         top.grid(row=0, column=0, sticky="ew", padx=16, pady=(14, 4))
         top.grid_columnconfigure(0, weight=1)
-        ctk.CTkLabel(top, text="Conversation", font=_font(14, "bold"), anchor="w").grid(row=0, column=0, sticky="w")
+        title = ctk.CTkFrame(top, fg_color="transparent")
+        title.grid(row=0, column=0, sticky="w")
+        ctk.CTkLabel(title, text="Conversation", font=_font(14, "bold"), anchor="w").pack(side="left")
+        # the score as Pitchside reads it, so you can see at a glance that it's right
+        self.score_label = ctk.CTkLabel(title, text="", font=_font(14, "bold"), text_color=COLORS["event"], anchor="w")
+        self.score_label.pack(side="left", padx=(14, 0))
         self.good_btn = ctk.CTkButton(
             top, text="Good call", width=84, height=26, state="disabled", command=lambda: self.rate_last(True)
         )
@@ -362,14 +366,13 @@ class PitchsideApp(ctk.CTk):
             )
         else:
             self._hide_banner()
-        if is_calibrated(self.cfg):
-            self.calib_btn.configure(text="Calibrate scoreboard", border_width=0)
-        else:
-            self.calib_btn.configure(
-                text="Calibrate scoreboard (not done yet: goals won't be noticed)",
-                border_width=2,
-                border_color=COLORS["event"],
-            )
+        # only needed if Pitchside can't find the scoreboard by itself
+        needs_hand = not self.cfg.events.score_box and not self.cfg.analyst.enabled
+        self.calib_btn.configure(
+            text="Set the scoreboard by hand" + (" (needed while the analyst is off)" if needs_hand else ""),
+            border_width=2 if needs_hand else 0,
+            border_color=COLORS["event"],
+        )
 
     def _set_running_ui(self, mode: str | None) -> None:
         self.mode = mode
@@ -433,6 +436,7 @@ class PitchsideApp(ctk.CTk):
         self.talk_label.configure(text="quiet", text_color=COLORS["info"])
         self.live_label.configure(text="")
         self.analyst_label.configure(text="")
+        self.score_label.configure(text="")
         self._refresh_hints()
 
     # -- messages from the engine ----------------------------------------------
@@ -500,8 +504,12 @@ class PitchsideApp(ctk.CTk):
             self._show_preview(a, b)
         elif kind == "names":
             self._names_changed(a, b)
-        elif kind == "analysis":
-            self.analyst_label.configure(text=f"Analyst: {a}")
+        elif kind == "analyst":
+            self._show_analyst(a, b or "")
+        elif kind == "score":
+            self.score_label.configure(text=a or "")
+        elif kind == "score_box":
+            self._save_score_box(a)
         elif kind == "capture":
             self._add_line("info", f"Watching your screen (capture method: {a}).")
         elif kind == "metrics":
@@ -515,6 +523,22 @@ class PitchsideApp(ctk.CTk):
                     + ("\nGame looks paused" if m.paused else "")
                 )
             )
+
+    def _show_analyst(self, state: str, text: str) -> None:
+        """What the match analyst last saw, or why it isn't looking."""
+        name = {"offline": "Match analyst (not available)", "limited": "Match analyst (cheap model only)"}.get(state, "Match analyst")
+        self.analyst_label.configure(
+            text=f"{name}: {text}" if state != "off" and text else "", text_color=ANALYST_COLORS.get(state, COLORS["info"])
+        )
+
+    def _save_score_box(self, box: list) -> None:
+        """Pitchside found the scoreboard by itself: remember where, for next time."""
+        try:
+            cfg = self._load_config()
+            cfg.events.score_box = [round(v, 4) for v in box]
+            self.save_config(cfg)
+        except (ConfigError, OSError) as exc:
+            log.warning("couldn't save where the scoreboard is: %s", exc)
 
     @property
     def ai_name(self) -> str:
@@ -691,7 +715,7 @@ class SettingsWindow(_Dialog):
             general, text="Pick one or type your own, like \"Parisian\".", font=_font(11), text_color=COLORS["info"]
         ).grid(row=r, column=1, columnspan=2, sticky="w", padx=(16, 0))
         r += 1
-        ctk.CTkLabel(general, text="Tell Pitchside about you (optional)", font=_font(13, "bold")).grid(
+        ctk.CTkLabel(general, text="About you and how you play", font=_font(13, "bold")).grid(
             row=r, column=0, columnspan=3, sticky="w", pady=(18, 2)
         )
         r += 1
@@ -701,7 +725,10 @@ class SettingsWindow(_Dialog):
         r += 1
         ctk.CTkLabel(
             general,
-            text='For example: "I support Arsenal and play Career Mode. Be a bit cheeky."',
+            text='The voice and the match analyst both read this. For example: "My career is with Leeds. '
+            'I rush my passes near the box, and I want to win the ball higher up."',
+            wraplength=640,
+            justify="left",
             font=_font(11),
             text_color=COLORS["info"],
         ).grid(row=r, column=0, columnspan=3, sticky="w")
@@ -745,8 +772,8 @@ class SettingsWindow(_Dialog):
         r += 1
         ctk.CTkLabel(
             coaching,
-            text="Tips and look-backs only come when the match analyst is sure what happened,\n"
-            "and wait for a calm moment like a replay or a pause.",
+            text="Advice is checked against the footage a second time before it's said, and waits for a\n"
+            "calm moment like a replay or a stoppage.",
             font=_font(11),
             text_color=COLORS["info"],
             justify="left",
@@ -754,30 +781,36 @@ class SettingsWindow(_Dialog):
         r += 1
         ctk.CTkLabel(coaching, text="Match analyst", font=_font(13, "bold")).grid(row=r, column=0, sticky="w", pady=(18, 2))
         self.analyst = ctk.CTkOptionMenu(coaching, values=list(ANALYST_CHOICES), width=280)
-        current = cfg.analyst.model if cfg.analyst.enabled else ""
+        current = cfg.analyst.mode if cfg.analyst.enabled else ""
         self.analyst.set(next((k for k, v in ANALYST_CHOICES.items() if v == current), list(ANALYST_CHOICES)[0]))
         self.analyst.grid(row=r, column=1, sticky="e", pady=(18, 2))
         r += 1
         ctk.CTkLabel(coaching, text="Studies your play", font=_font(13, "bold")).grid(row=r, column=0, sticky="w", pady=(10, 2))
         self.analyst_every = ctk.CTkOptionMenu(coaching, values=list(ANALYST_EVERY), width=280)
         self.analyst_every.set(
-            next((k for k, v in ANALYST_EVERY.items() if v == cfg.analyst.every_seconds), "Every 40 seconds")
+            next((k for k, v in ANALYST_EVERY.items() if v == cfg.analyst.every_seconds), "At least every 40 seconds")
         )
         self.analyst_every.grid(row=r, column=1, sticky="e", pady=(10, 2))
         r += 1
         ctk.CTkLabel(
             coaching,
-            text="The analyst looks at the last 30 seconds of screenshots together before anything is said.\n"
-            "Each look is a small extra request to Google, so more often costs a bit more.",
+            text="Automatic: a cheap, quick model watches video of your play and reads the score, and smarter\n"
+            "ones double-check advice and study goals. It's made to fit Google's free daily limits.\n"
+            "Smart models for everything only works with billing turned on.",
             font=_font(11),
             text_color=COLORS["info"],
             justify="left",
         ).grid(row=r, column=0, columnspan=2, sticky="w")
         r += 1
+        self.talks = ctk.CTkSwitch(coaching, text="A short team talk at half-time and full-time")
+        if cfg.analyst.match_talks:
+            self.talks.select()
+        self.talks.grid(row=r, column=0, columnspan=2, sticky="w", pady=(16, 2))
+        r += 1
         self.talk_pause = ctk.CTkSwitch(coaching, text="Give me a quick review when I pause")
         if cfg.stream.talk_on_pause:
             self.talk_pause.select()
-        self.talk_pause.grid(row=r, column=0, columnspan=2, sticky="w", pady=(18, 2))
+        self.talk_pause.grid(row=r, column=0, columnspan=2, sticky="w", pady=(8, 2))
 
         # Game
         r = 0
@@ -835,19 +868,31 @@ class SettingsWindow(_Dialog):
             text_color=COLORS["info"],
         ).grid(row=r, column=0, columnspan=2, sticky="w")
         r += 1
+        self.echo = ctk.CTkSwitch(audio, text="Echo filter: keep the game's sound out of my mic")
+        if cfg.audio.echo_filter:
+            self.echo.select()
+        self.echo.grid(row=r, column=0, columnspan=2, sticky="w", pady=(18, 2))
+        r += 1
+        ctk.CTkLabel(
+            audio,
+            text="For speakers: takes out FIFA's commentators, the crowd and Pitchside's own voice, like a phone does.",
+            font=_font(11),
+            text_color=COLORS["info"],
+        ).grid(row=r, column=0, columnspan=2, sticky="w")
+        r += 1
         self.interrupt = ctk.CTkSwitch(audio, text="Talking over Pitchside makes it stop and listen")
         if cfg.audio.allow_interrupt:
             self.interrupt.select()
         self.interrupt.grid(row=r, column=0, columnspan=2, sticky="w", pady=(14, 2))
         r += 1
-        self.mute = ctk.CTkSwitch(audio, text="I'm using speakers: mute my mic while Pitchside talks")
+        self.mute = ctk.CTkSwitch(audio, text="Mute my mic while Pitchside talks")
         if cfg.audio.mute_mic_while_ai_speaks:
             self.mute.select()
-        self.mute.grid(row=r, column=0, columnspan=2, sticky="w", pady=(18, 2))
+        self.mute.grid(row=r, column=0, columnspan=2, sticky="w", pady=(14, 2))
         r += 1
         ctk.CTkLabel(
             audio,
-            text="Headphones work best: with speakers the mic hears the game and Pitchside's own voice.",
+            text="Only if it still hears itself with the echo filter on. You can't talk over it while it's muted.",
             font=_font(11),
             text_color=COLORS["info"],
             wraplength=520,
@@ -863,8 +908,8 @@ class SettingsWindow(_Dialog):
         r += 1
         ctk.CTkLabel(
             learning,
-            text="It saves short notes when you react to what it says, when you press Good call or Not useful,\n"
-            "and when you tell it how you play. It reads them at the start of every session.",
+            text="It remembers what you tell it about how you play, what you thought of its advice, and how your\n"
+            "matches went. Good call and Not useful change what it brings up, right away.",
             font=_font(11),
             text_color=COLORS["info"],
             justify="left",
@@ -897,18 +942,22 @@ class SettingsWindow(_Dialog):
             self.after(250, self.key_entry.focus_set)
 
     def _show_notes(self) -> None:
-        notes = self.app.notebook.notes
+        book = self.app.notebook
+        notes = book.notes
         self.notes_box.configure(state="normal")
         self.notes_box.delete("1.0", "end")
-        if not notes:
-            self.notes_box.insert("end", "Nothing yet. Play a match and react to what it says.")
         for kind, title in KIND_TITLES.items():
             items = [n for n in notes if n["kind"] == kind]
             if items:
-                self.notes_box.insert("end", title + "\n")
+                self.notes_box.insert("end", title.replace("they've", "you've").replace("they", "you") + "\n")
                 for n in items:
                     self.notes_box.insert("end", f"  - {n['text']}  ({n.get('at', '')})\n")
                 self.notes_box.insert("end", "\n")
+        for title, text in (("Advice you want more or less of", book.taste_text()), ("Your last matches", book.history_text(10))):
+            if text:
+                self.notes_box.insert("end", title + "\n" + text.replace("they", "you") + "\n\n")
+        if self.notes_box.get("1.0", "end").strip() == "":
+            self.notes_box.insert("end", "Nothing yet. Play a match and react to what it says.")
         self.notes_box.configure(state="disabled")
 
     def _forget(self) -> None:
@@ -941,15 +990,17 @@ class SettingsWindow(_Dialog):
         if self.tips.get() in TIP_CHOICES:
             cfg.stream.tips_every_seconds = float(TIP_CHOICES[self.tips.get()])
         cfg.stream.talk_on_pause = bool(self.talk_pause.get())
-        analyst_model = ANALYST_CHOICES.get(self.analyst.get(), "gemini-3.6-flash")
-        cfg.analyst.enabled = bool(analyst_model)
-        if analyst_model:
-            cfg.analyst.model = analyst_model
+        mode = ANALYST_CHOICES.get(self.analyst.get(), "auto")
+        cfg.analyst.enabled = bool(mode)
+        if mode:
+            cfg.analyst.mode = mode
         cfg.analyst.every_seconds = float(ANALYST_EVERY.get(self.analyst_every.get(), 40))
+        cfg.analyst.match_talks = bool(self.talks.get())
         cfg.learning.enabled = bool(self.learn.get())
         self.app.notebook.enabled = cfg.learning.enabled
         cfg.audio.mic_filter = FILTER_CHOICES.get(self.filter.get(), "strong")
         cfg.audio.allow_interrupt = bool(self.interrupt.get())
+        cfg.audio.echo_filter = bool(self.echo.get())
         cfg.capture.monitor = ["Main monitor", "Monitor 2", "Monitor 3", "Monitor 4"].index(self.monitor.get())
         cfg.audio.input_device = "" if self.mic.get() == DEFAULT_DEVICE else self.mic.get()
         cfg.audio.output_device = "" if self.spk.get() == DEFAULT_DEVICE else self.spk.get()
@@ -969,7 +1020,7 @@ class CalibrateWindow(_Dialog):
     DELAY = 5
 
     def __init__(self, app: PitchsideApp):
-        super().__init__(app, "Calibrate scoreboard", "1000x760")
+        super().__init__(app, "Set the scoreboard by hand", "1000x760")
         self.frame = None
         self.photo = None
         self.scale = 1.0
@@ -1007,11 +1058,16 @@ class CalibrateWindow(_Dialog):
         )
         self.save_btn = ctk.CTkButton(bottom, text="Save", width=90, state="disabled", command=self._save)
         self.save_btn.grid(row=0, column=3)
+        if not app.cfg.events.find_score_box:  # it was set by hand before
+            ctk.CTkButton(
+                row, text="Find it automatically again", fg_color="#374151", hover_color="#4b5563", command=self._automatic
+            ).pack(side="right")
         self._intro()
 
     def _intro(self) -> None:
         self.step.configure(
-            text="1. Start a match in FIFA 19 so the scoreboard is on screen.\n"
+            text="Pitchside normally finds the scoreboard by itself. If it keeps getting it wrong, show it here.\n"
+            "1. Start a match in FIFA 19 so the scoreboard is on screen.\n"
             f"2. Press Capture, then switch to FIFA. Pitchside takes a screenshot after {self.DELAY} seconds and comes back.\n"
             "3. Drag a tight box around the two score numbers. Leave the match clock out."
         )
@@ -1084,13 +1140,15 @@ class CalibrateWindow(_Dialog):
         self.canvas.create_image(self.offset[0], self.offset[1], image=self.photo, anchor="nw")
         self.step.configure(
             text="Drag a tight box around the two score numbers only (not the clock). "
-            "The yellow box is where Pitchside looks now. Then press Save."
+            + ("The yellow box is where Pitchside looks now. " if self.app.cfg.events.score_box else "")
+            + "Then press Save."
         )
-        x0, y0, x1, y1 = self._box_to_canvas(self.app.cfg.events.score_box)
-        self.canvas.create_rectangle(x0, y0, x1, y1, outline="#fbbf24", width=2, dash=(4, 3))
         self.box = None
         self.save_btn.configure(state="disabled")
-        self._update_zoom(self.app.cfg.events.score_box, "Current box")
+        now = self.app.cfg.events.score_box
+        if now:
+            self.canvas.create_rectangle(*self._box_to_canvas(now), outline="#fbbf24", width=2, dash=(4, 3))
+            self._update_zoom(now, "Current box")
 
     def _box_to_canvas(self, box):
         h, w = self.frame.shape[:2]
@@ -1157,14 +1215,20 @@ class CalibrateWindow(_Dialog):
     def _save(self) -> None:
         if not self.box:
             return
+        self._store([round(v, 4) for v in self.box], False, "Scoreboard position saved. Try Test detection and score a goal to check it.")
+
+    def _automatic(self) -> None:
+        self._store([], True, "Pitchside will find the scoreboard by itself again when a match starts.")
+
+    def _store(self, box: list, find: bool, line: str) -> None:
         cfg = self.app._load_config()
-        cfg.events.score_box = [round(v, 4) for v in self.box]
+        cfg.events.score_box, cfg.events.find_score_box = box, find
         try:
             self.app.save_config(cfg)
         except (ConfigError, OSError) as exc:
             self.zoom_text.configure(text=f"Couldn't save: {exc}", text_color=COLORS["error"])
             return
-        self.app._add_line("info", "Scoreboard position saved. Try Test detection and score a goal to check it.")
+        self.app._add_line("info", line)
         self.destroy()
 
 

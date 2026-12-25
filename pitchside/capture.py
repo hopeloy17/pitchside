@@ -10,8 +10,9 @@ from typing import Callable
 import numpy as np
 
 from .cards import FrameBuffer
+from .clips import Footage
 from .config import CaptureConfig, EventsConfig
-from .events import EventDetector, GameEvent, crop_fraction
+from .events import EventDetector, GameEvent
 
 
 class CaptureError(RuntimeError):
@@ -80,16 +81,6 @@ class ScreenGrabber:
             pass
 
 
-def expand_box(box, sx: float, sy: float):
-    """Grow a fractional box around its centre, staying on screen."""
-    left, top, w, h = box
-    cx, cy = left + w / 2, top + h / 2
-    nw, nh = min(1.0, w * sx), min(1.0, h * sy)
-    nl = min(max(0.0, cx - nw / 2), 1.0 - nw)
-    nt = min(max(0.0, cy - nh / 2), 1.0 - nh)
-    return [nl, nt, nw, nh]
-
-
 def looks_black(frame: np.ndarray) -> bool:
     return float(frame[::8, ::8].mean()) < 2.0
 
@@ -106,6 +97,8 @@ class CaptureThread(threading.Thread):
         on_event: Callable[[GameEvent], None],
         on_error: Callable[[str], None] = lambda msg: print(msg, file=sys.stderr),
         on_metrics: Callable[[EventDetector], None] | None = None,
+        footage: Footage | None = None,
+        checked: bool = False,
     ):
         super().__init__(name="pitchside-capture", daemon=True)
         self.capture_cfg = capture_cfg
@@ -114,7 +107,8 @@ class CaptureThread(threading.Thread):
         self.on_event = on_event
         self.on_error = on_error
         self.on_metrics = on_metrics
-        self.detector = EventDetector(events_cfg)
+        self.footage = footage
+        self.detector = EventDetector(events_cfg, checked=checked)
         self.backend_name: str | None = None
         self.ready = threading.Event()
         self.failed: str | None = None
@@ -133,7 +127,6 @@ class CaptureThread(threading.Thread):
         self.backend_name = grabber.backend
         self.ready.set()
         period = 1.0 / self.capture_cfg.detect_fps
-        card_box = expand_box(self.events_cfg.score_box, 2.5, 1.6)
         black_since: float | None = None
         warned_black = False
         try:
@@ -157,9 +150,13 @@ class CaptureThread(threading.Thread):
                             )
                     else:
                         black_since = None
-                    self.buffer.add(now, frame, crop_fraction(frame, card_box))
+                    kept = self.buffer.add(now, frame)
                     for event in self.detector.update(frame, now):
                         self.on_event(event)
+                    if self.footage is not None:
+                        # with no scoreboard on screen it's a replay, a cutscene or a menu
+                        live = not self.detector.paused and self.detector.score_visible(now) is not False
+                        self.footage.add(now, kept.frame, live, sharp=frame)
                     if self.on_metrics:
                         self.on_metrics(self.detector)
                 elapsed = time.monotonic() - started

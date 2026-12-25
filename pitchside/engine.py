@@ -5,11 +5,14 @@ engine.stop(). Messages are tuples:
 
     ("status", state, text)   state: starting, watching, connecting, live,
                                      reconnecting, stopped, error
-    ("line", kind, text)      kind: you, ai, you_partial, ai_partial, event, info, error
+    ("line", kind, text)      kind: you, ai, you_partial, ai_partial, event, info, notice, error
     ("image", jpeg, label)    what the AI was just shown (or, when testing, the screen)
     ("capture", backend, None)
     ("names", ai_name, user_name)   you renamed the AI or yourself by voice
-    ("analysis", summary, phase)    the match analyst's latest read of play
+    ("analyst", state, text)  the match analyst: "watching", "limited", "offline" or "off",
+                              and what it last saw, or why it can't look
+    ("score", text, None)     the score as read from the scoreboard
+    ("score_box", box, None)  found where the scoreboard is: worth saving
     ("metrics", Metrics, None) only when testing detection
 """
 
@@ -25,6 +28,7 @@ import cv2
 
 from .cards import FrameBuffer, encode_jpeg
 from .capture import CaptureError, CaptureThread
+from .clips import Footage
 from .config import Config
 from .events import EventKind, GameEvent
 
@@ -70,6 +74,8 @@ def friendly_error(exc: BaseException) -> str:
 def draw_score_box(frame_bgr, box):
     """Copy of the frame with the score box outlined (for the test preview)."""
     out = frame_bgr.copy()
+    if not box:
+        return out
     h, w = out.shape[:2]
     x0, y0 = int(box[0] * w), int(box[1] * h)
     x1, y1 = int((box[0] + box[2]) * w), int((box[1] + box[3]) * h)
@@ -79,14 +85,16 @@ def draw_score_box(frame_bgr, box):
 
 
 def default_audio(cfg: Config, loop):
-    from .audio import Microphone, Speaker, SpeechGate
+    from .audio import EchoFilter, Microphone, Speaker, SpeechGate
 
     speaker = Speaker(cfg.audio.output_device)
+    echo = EchoFilter() if cfg.audio.echo_filter else None
     mic = Microphone(
         loop,
         cfg.audio.input_device,
         muted=lambda: cfg.audio.mute_mic_while_ai_speaks and speaker.playing,
-        gate=SpeechGate(cfg.audio.mic_filter),
+        gate=SpeechGate(cfg.audio.mic_filter, after_echo=echo is not None and echo.running),
+        echo=echo,
     )
     return mic, speaker
 
@@ -105,6 +113,8 @@ class Engine:
         self.watch_only = watch_only
         self.messages: queue.Queue = queue.Queue()
         self.buffer = FrameBuffer()
+        studying = cfg.analyst.enabled and not watch_only
+        self.footage = Footage() if studying else None
         self._client = client
         self._audio_factory = audio_factory
         self._capture_factory = capture_factory
@@ -202,7 +212,10 @@ class Engine:
                 metrics_at[0] = now
                 self._post("metrics", detector.metrics)
 
-        cap = self._capture_factory(cfg.capture, cfg.events, self.buffer, on_event, on_error=on_error, on_metrics=on_metrics)
+        cap = self._capture_factory(
+            cfg.capture, cfg.events, self.buffer, on_event, on_error=on_error, on_metrics=on_metrics,
+            footage=self.footage, checked=self.footage is not None,
+        )
         self.capture = cap
         cap.start()
         await loop.run_in_executor(None, cap.ready.wait)
@@ -216,6 +229,7 @@ class Engine:
                 await self._live(sink)
         finally:
             cap.stop()
+            await loop.run_in_executor(None, cap.join, 2.0)
             for thing in (self.mic, self.speaker):
                 if thing is not None:
                     try:
@@ -236,13 +250,20 @@ class Engine:
 
         sink["event"] = show
         self._post("status", "watching", "Testing detection: no AI, no cost")
+        if not self.cfg.events.score_box:
+            self._post(
+                "line", "info",
+                "Pitchside doesn't know where your scoreboard is yet, so goals can't be tested. It finds it by itself "
+                "the first time you press Start during a match, or you can set it by hand.",
+            )
         while not self._stop.is_set():
             latest = self.buffer.latest()
             if latest is not None:
                 frame = latest.frame
                 # the buffer keeps a smaller copy; draw the box on it
                 preview = draw_score_box(frame, self.cfg.events.score_box)
-                self._post("image", encode_jpeg(preview, 768, 75), "your screen (yellow box = where it looks for the score)")
+                caption = "your screen (yellow box = where it looks for the score)" if self.cfg.events.score_box else "your screen"
+                self._post("image", encode_jpeg(preview, 768, 75), caption)
             try:
                 await asyncio.wait_for(self._stop.wait(), timeout=PREVIEW_EVERY)
             except asyncio.TimeoutError:
@@ -264,14 +285,21 @@ class Engine:
             on_state=lambda state, text: self._post("status", state, text),
             on_image=lambda jpeg, label: self._post("image", jpeg, label),
             on_names=lambda name, user_name: self._post("names", name, user_name),
-            on_analysis=lambda a: self._post("analysis", a.short(), a.phase_now),
+            on_analyst=lambda state, text: self._post("analyst", state, text),
+            on_score=lambda text: self._post("score", text),
+            on_box=lambda box: self._post("score_box", box),
             notebook=self.notebook,
+            footage=self.footage,
+            detector=lambda: self.capture.detector if self.capture is not None else None,
         )
         self._buddy = buddy
         buddy.client()  # fails here if there's no API key
         sink["event"] = buddy.push_event
         self.speaker.start()
         self.mic.start()
+        echo = getattr(self.mic, "echo", None)
+        if echo is not None and echo.problem:
+            self._post("line", "notice", f"The echo filter isn't running: {echo.problem}. Headphones avoid the problem.")
         run = asyncio.create_task(buddy.run_forever())
         stopper = asyncio.create_task(self._stop.wait())
         try:
@@ -284,8 +312,10 @@ class Engine:
             await asyncio.gather(run, return_exceptions=True)
         finally:
             try:
-                buddy.session_notes()
+                summary = buddy.finish()
+                if summary:
+                    self._post("line", "info", summary)
             except Exception:
-                log.exception("saving session notes")
+                log.exception("finishing the session")
             self._buddy = None
 

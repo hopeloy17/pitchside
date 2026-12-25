@@ -143,12 +143,14 @@ def cmd_run(args) -> None:
             elif kind == "line" and not a.endswith("_partial"):
                 print(format_line(a, b, cfg.ai.name or "Pitchside"))
             elif kind == "names":
-                _save_names(args.config, a, b)
+                _save(args.config, lambda c, n=a, u=b: (setattr(c.ai, "name", n), setattr(c.ai, "user_name", u)), "the names")
                 print(f"[pitchside] names saved: it's called {a}" + (f", and it calls you {b}" if b else ""))
             elif kind == "capture":
                 print(f"[pitchside] watching the screen with {a}")
-            elif kind == "analysis":
-                print(f"[analyst] {a}")
+            elif kind == "analyst" and b:
+                print(f"[analyst] {b}")
+            elif kind == "score_box":
+                _save(args.config, lambda c, box=a: setattr(c.events, "score_box", [round(v, 4) for v in box]), "the scoreboard")
     except KeyboardInterrupt:
         print("\n[pitchside] bye!")
         engine.stop()
@@ -157,15 +159,16 @@ def cmd_run(args) -> None:
         raise SystemExit(exit_code)
 
 
-def _save_names(path: str, name: str, user_name: str) -> None:
+def _save(path: str, change, what: str) -> None:
+    """Change something in the settings file while running."""
     from .config import save
 
     try:
         cfg = load(path) if Path(path).exists() else load(None)
-        cfg.ai.name, cfg.ai.user_name = name, user_name
+        change(cfg)
         save(cfg, path)
     except Exception as exc:
-        print(f"[pitchside] couldn't save the names: {exc}")
+        print(f"[pitchside] couldn't save {what}: {exc}")
 
 
 def cmd_app(args) -> None:

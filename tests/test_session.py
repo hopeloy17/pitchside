@@ -12,15 +12,21 @@ from google.genai import types
 from pitchside.cards import FrameBuffer
 from pitchside.config import Config
 from pitchside.events import EventKind, GameEvent
+from pitchside.learning import Notebook
+from pitchside.match import Play
+from pitchside.scoreboard import ScoreWatch, parse_reading
 from pitchside.session import (
-    SCORE_CUE,
+    FACTS_TOOL,
+    HOW_TO_TOOL,
+    REMEMBER_TOOL,
     FramePolicy,
     LiveBuddy,
     build_connect_config,
+    build_prompt,
     is_fatal,
 )
 
-from helpers import draw_score, pitch
+from helpers import FakeBrains, check_answer, draw_score, film, look_answer, pitch, play_answer, score_answer
 
 
 class FakeSpeaker:
@@ -84,7 +90,7 @@ def filled_buffer():
     now = time.monotonic()
     for i in range(30):
         frame = draw_score(pitch(i), "1 - 0")
-        buf.add(now - 2 + i / 15, frame, frame[30:80, 100:300])
+        buf.add(now - 2 + i / 15, frame)
     return buf
 
 
@@ -92,54 +98,67 @@ def filled_buffer():
 def cfg():
     c = Config()
     c.stream.ambient_every_seconds = 1.0
+    c.ai.api_key = "test"
     return c
 
 
-def test_session_sends_frames_events_audio_and_plays_replies(cfg):
+def make_buddy(cfg, brains=None, **kw):
+    """A buddy whose analyst answers from a script."""
+    lines = []
+    kw.setdefault("buffer", filled_buffer())
+    kw.setdefault("speaker", FakeSpeaker())
+    buffer, speaker = kw.pop("buffer"), kw.pop("speaker")
+    buddy = LiveBuddy(cfg, buffer, speaker, asyncio.Queue(), emit=lambda k, t: lines.append((k, t)),
+                      on_state=lambda s, t: None, **kw)
+    buddy.lines = lines
+    brains = brains or FakeBrains()
+    buddy.brains = brains
+    if buddy.analyst is not None:
+        buddy.analyst.brains = buddy.scores.brains = brains
+    return buddy
+
+
+def cues(buddy):
+    out = []
+    while not buddy._cues.empty():
+        out.append(buddy._cues.get_nowait())
+    return out
+
+
+def seen(home, away, clock="20:00", t=None, **kw):
+    return parse_reading(score_answer(home, away, clock, **kw), time.monotonic() if t is None else t)
+
+
+def test_session_sends_audio_and_screenshots_and_plays_replies(cfg):
     async def scenario():
-        buf = filled_buffer()
         speaker = FakeSpeaker()
-        mic_q = asyncio.Queue()
-        said = []
-        buddy = LiveBuddy(cfg, buf, speaker, mic_q, say=said.append)
+        buddy = make_buddy(cfg, speaker=speaker)
         session = FakeSession()
         task = asyncio.create_task(buddy.run_session(session))
-
         await asyncio.sleep(0.1)
-        await mic_q.put(b"\x00\x00" * 800)  # you start talking
+        await buddy.mic_queue.put(b"\x00\x00" * 800)  # you start talking
         await asyncio.sleep(0.2)
-        buddy.push_event(GameEvent(EventKind.SCORE_CHANGED, time.monotonic(), "test"))
+        buddy.say("[GOAL] test", draw_score(pitch(3), "1 - 0"), "goal card")
         await asyncio.sleep(2.5)
         await session.incoming.put(reply("Get in! One-nil!"))
         await asyncio.sleep(0.2)
         await session.incoming.put(None)  # server closes the session
         with pytest.raises(ConnectionError):
             await task
-        return session, speaker, said
+        return session, speaker, buddy
 
-    session, speaker, said = asyncio.run(scenario())
-
-    # mic audio went out in Gemini's format
+    session, speaker, buddy = asyncio.run(scenario())
     assert session.audio() and session.audio()[0].mime_type == "audio/pcm;rate=16000"
-
     images = session.images()
     assert len(images) >= 2
     for blob in (b for _, b in images):
         assert blob.mime_type == "image/jpeg"
         assert cv2.imdecode(np.frombuffer(blob.data, np.uint8), cv2.IMREAD_COLOR) is not None
-    # never more than one image per second
-    times = [t for t, _ in images]
+    times = [t for t, _ in images]  # never more than one image per second
     assert all(b - a >= 0.99 for a, b in zip(times, times[1:]))
-
-    # the goal produced the 2x2 card followed by the text cue
-    assert SCORE_CUE in session.texts()
-    card_shapes = [
-        cv2.imdecode(np.frombuffer(b.data, np.uint8), cv2.IMREAD_COLOR).shape[:2] for _, b in images
-    ]
-    assert (432, 768) in card_shapes
-
+    assert session.texts() == ["[GOAL] test"]
     assert len(speaker.data) == 480
-    assert "Pitchside: Get in! One-nil!" in said
+    assert ("ai", "Get in! One-nil!") in buddy.lines
 
 
 def test_interruption_stops_playback(cfg):
@@ -173,20 +192,23 @@ def test_connect_config(cfg):
     assert c.proactivity is None
 
 
-def test_stale_events_are_dropped(cfg):
+def test_late_news_is_dropped(cfg):
     async def scenario():
-        buddy = LiveBuddy(cfg, filled_buffer(), FakeSpeaker(), asyncio.Queue(), say=lambda s: None)
+        buddy = make_buddy(cfg)
+        buddy.push_event(GameEvent(EventKind.PAUSED, time.monotonic() - 60))
+        events = asyncio.create_task(buddy._watch_events())
         session = FakeSession()
-        buddy.push_event(GameEvent(EventKind.SCORE_CHANGED, time.monotonic() - 60))
-        task = asyncio.create_task(buddy._send_frames(session))
-        await asyncio.sleep(0.3)
-        task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await task
-        return session
+        buddy.say("old news", ttl=-1)
+        buddy.say("fresh news")
+        sender = asyncio.create_task(buddy._send_cues(session))
+        await asyncio.sleep(0.2)
+        for t in (events, sender):
+            t.cancel()
+        await asyncio.gather(events, sender, return_exceptions=True)
+        return buddy, session
 
-    session = asyncio.run(scenario())
-    assert SCORE_CUE not in session.texts()
+    buddy, session = asyncio.run(scenario())
+    assert buddy.lines == [] and session.texts() == ["fresh news"]
 
 
 def test_policy_skips_unchanged_screens_and_respects_gap():
@@ -327,32 +349,19 @@ def test_never_sends_the_unsupported_proactivity_option(cfg):
     assert "proactiv" not in str(_setup_message(conf)).lower()
 
 
-def test_hype_coach_prompt(cfg):
-    from pitchside.session import build_prompt
-
-    p = build_prompt(cfg, learned="Comments the player liked:\n- \"nice switch\"")  # hype, Xbox, French
-    assert "Always speak English, with a French accent" in p
-    assert "hype man who genuinely knows football" in p
-    assert "Everything else waits" in p and "look back" in p  # no instant guessing
-    assert "get_match_analysis" in p and "[ANALYST]" in p
-    assert "Long quiet stretches are good" in p
-    assert "If it could apply to any match, don't say it" in p and "don't mention the score" in p
-    assert "never recite it" in p
-    assert "Threaded through pass RB + Y" in p and "Driven ground pass RB + A" in p
-    assert "Triangle" not in p
-    assert "- When:" in p  # the playbook
-    assert "nice switch" in p and "remember tool" in p  # learning
-    assert "two short sentences" not in p and "at most" not in p  # no rigid scripting
-    cfg.ai.controller = "playstation"
-    cfg.ai.style = "calm"
-    cfg.ai.accent = ""
-    cfg.learning.enabled = False
-    cfg.analyst.enabled = False
-    p = build_prompt(cfg, learned="should not appear")
-    assert "Threaded through pass R1 + Triangle" in p and "RB + Y" not in p
-    assert "calm, sharp coach" in p and "hype man" not in p
-    assert "accent" not in p and "should not appear" not in p and "remember tool" not in p
-    assert "no match analyst" in p
+def test_prompt_is_short_and_fits_the_settings(cfg):
+    cfg.ai.name, cfg.ai.user_name, cfg.ai.persona = "Bob", "Boss", "I play as Luton Town"
+    p = build_prompt(cfg, learned="Comments they liked:\n- \"nice switch\"", match="LUT 1-0 CAR")
+    assert p.startswith("You're Bob, on the sofa next to Boss")
+    assert "with a French accent" in p and "hype man" in p
+    assert "nice switch" in p and "Luton Town" in p and "LUT 1-0 CAR" in p
+    for tag in ("[GOAL]", "[GOAL REVIEW]", "[LOOK BACK]", "[WELL PLAYED]", "[HALF-TIME]", "[FULL-TIME]", "[PAUSED]"):
+        assert tag in p
+    assert "RB +" not in p and "LB +" not in p  # tips and buttons only come with a moment they fit
+    assert len(build_prompt(cfg).split()) < 650
+    cfg.ai.style, cfg.ai.accent = "calm", ""
+    p = build_prompt(cfg)
+    assert "calm and sharp" in p and "hype man" not in p and "accent" not in p
 
 
 def test_speech_detection_settings_are_sent(cfg):
@@ -366,22 +375,6 @@ def test_speech_detection_settings_are_sent(cfg):
     assert build_connect_config(cfg, None).realtime_input_config is None
 
 
-def test_pause_review_only_on_pause(cfg):
-    from pitchside.session import PAUSE_CUE
-
-    cfg.stream.talk_on_pause = True
-
-    async def scenario():
-        buddy = LiveBuddy(cfg, filled_buffer(), FakeSpeaker(), asyncio.Queue(), say=lambda s: None)
-        session = FakeSession()
-        await buddy._handle_event(session, GameEvent(EventKind.RESUMED, time.monotonic()))
-        assert session.texts() == []  # no filler when you unpause
-        await buddy._handle_event(session, GameEvent(EventKind.PAUSED, time.monotonic()))
-        return session
-
-    assert asyncio.run(scenario()).texts() == [PAUSE_CUE]
-
-
 def test_unsupported_setting_error_is_explained():
     from pitchside.engine import friendly_error
 
@@ -389,16 +382,12 @@ def test_unsupported_setting_error_is_explained():
     assert "isn't supported by this model" in msg
 
 
-def test_names_in_prompt_and_tool_declared(cfg):
-    from pitchside.session import build_prompt
-
-    cfg.ai.name = "Pierre"
-    cfg.ai.user_name = "Boss"
-    p = build_prompt(cfg)
-    assert p.startswith("You are Pierre,") and "you answer to it" in p and "Call the player Boss." in p
+def test_tools_are_declared(cfg):
     setup = str(_setup_message(build_connect_config(cfg, None)))
-    assert "set_names" in setup and "assistant_name" in setup
-    assert "get_match_analysis" in setup and "BLOCKING" in setup and "remember" in setup
+    for name in ("set_names", "assistant_name", FACTS_TOOL, HOW_TO_TOOL, REMEMBER_TOOL, "BLOCKING", "hesitating"):
+        assert name in setup
+    cfg.learning.enabled = False
+    assert REMEMBER_TOOL not in str(_setup_message(build_connect_config(cfg, None))["setup"]["tools"])
 
 
 def test_renaming_by_voice_saves_and_answers_the_tool_call(cfg):
@@ -522,3 +511,243 @@ def test_parse_seconds():
 
     assert parse_seconds("12s") == 12.0 and parse_seconds("1.5s") == 1.5
     assert parse_seconds(None) == 5.0 and parse_seconds("junk") == 5.0
+
+
+# -- goals, the match and advice ------------------------------------------------------------------
+def test_a_goal_is_announced_once_the_score_has_been_read(cfg):
+    async def scenario():
+        buddy = make_buddy(cfg, FakeBrains(score=score_answer(1, 0, "14:00")))
+        for _ in range(2):
+            buddy.scores._use(seen(0, 0, "13:30"), False)
+        cues(buddy)
+        t = time.monotonic()
+        await buddy.scores.hint(t)
+        first = cues(buddy)
+        await buddy.scores.hint(t + 1)  # it looks different again, but it's the same score
+        return buddy, first, cues(buddy)
+
+    buddy, first, after = asyncio.run(scenario())
+    assert len(first) == 1 and after == []
+    assert "They scored! It's the player's goal. It's LUT 1-0 CAR, 15th minute" in first[0].text
+    assert first[0].image is not None
+    assert ("event", "Goal! LUT 1-0 CAR") in buddy.lines and buddy.goals_seen == 1
+
+
+def test_a_conceded_goal_is_not_celebrated(cfg):
+    async def scenario():
+        buddy = make_buddy(cfg, FakeBrains(score=score_answer(0, 1, "14:00")))
+        for _ in range(2):
+            buddy.scores._use(seen(0, 0), False)
+        await buddy.scores.hint(time.monotonic())
+        return cues(buddy)
+
+    assert "They conceded" in asyncio.run(scenario())[0].text
+
+
+def test_if_the_score_cant_be_read_the_voice_is_told_to_be_careful(cfg):
+    async def scenario():
+        buddy = make_buddy(cfg, FakeBrains(score=None))
+        await buddy.scores.hint(time.monotonic())
+        await buddy.scores.hint(time.monotonic())
+        return cues(buddy)
+
+    out = asyncio.run(scenario())
+    assert len(out) == 1 and out[0].text.startswith("[MAYBE A GOAL]") and "say nothing at all" in out[0].text
+
+
+def follow_a_match(cfg, brains, seconds=30, **kw):
+    """A buddy that's been watching for a while."""
+    buddy = make_buddy(cfg, brains, **kw)
+    now = time.monotonic()
+    film(buddy.footage, now - seconds, seconds)
+    for _ in range(2):
+        buddy.scores._use(seen(1, 0, "20:00"), False)
+    buddy.memory.last_look_t = now - seconds + 3
+    buddy.lines.clear()
+    return buddy
+
+
+def test_advice_goes_from_the_footage_to_the_voice(cfg):
+    async def scenario():
+        buddy = follow_a_match(cfg, FakeBrains(watching=look_answer([play_answer(5, 10)]), double=check_answer("fixed")))
+        buddy.coach.last_remark = -1e9
+        buddy.policy.last_activity_t = 0
+        buddy._session = FakeSession()
+        buddy._last_cut = time.monotonic() - 2  # a replay has just started
+        await buddy._look()
+        assert cues(buddy) == []  # noted, but nothing's said yet
+        loop = asyncio.create_task(buddy._coach_loop())
+        await asyncio.sleep(1.8)
+        loop.cancel()
+        return buddy, cues(buddy)
+
+    buddy, out = asyncio.run(scenario())
+    assert len(out) == 1 and out[0].text.startswith("[LOOK BACK] About 20 seconds ago")
+    assert "Nelson waited at the top of the box" in out[0].text  # the corrected version
+    assert "Buttons: driven ground pass, RB + A." in out[0].text
+
+
+def test_a_note_that_doesnt_hold_up_is_never_said(cfg):
+    async def scenario():
+        buddy = follow_a_match(cfg, FakeBrains(watching=look_answer([play_answer(5, 10)]), double=check_answer("wrong")))
+        buddy.coach.last_remark, buddy.policy.last_activity_t = -1e9, 0
+        buddy._session, buddy._last_cut = FakeSession(), time.monotonic() - 2
+        await buddy._look()
+        loop = asyncio.create_task(buddy._coach_loop())
+        await asyncio.sleep(1.5)
+        loop.cancel()
+        return buddy, cues(buddy)
+
+    buddy, out = asyncio.run(scenario())
+    assert out == [] and buddy.memory.plays == []
+
+
+def test_half_time_talk(cfg):
+    talk = {"went_well": "The goal", "problem": "Holding on to it", "do_this": "Pass earlier", "move": "one_two",
+            "topic": "hesitating", "compared": ""}
+
+    async def scenario(answer):
+        buddy = follow_a_match(cfg, FakeBrains(watching=look_answer(clock="45:20"), talk=answer))
+        now = time.monotonic()
+        buddy.memory.add_story(now - 30, now - 20, "Luton pressed high.")
+        buddy.keeper.note_clock(45 * 60, now)
+        buddy._on_screen(parse_reading(score_answer(0, 0, screen="half_time", visible=False), now))
+        buddy._on_screen(parse_reading(score_answer(0, 0, screen="half_time", visible=False), now))  # seen twice
+        await asyncio.sleep(1.5)
+        return buddy, cues(buddy)
+
+    buddy, _ = asyncio.run(scenario(talk))
+    assert buddy.lines.count(("event", "Half-time")) == 1
+    assert [r.kind for r in buddy.coach.ready] == ["half_time"] and buddy.memory.focus == "Pass earlier"
+    buddy, out = asyncio.run(scenario(None))  # nobody could prepare one: the voice gets the notes instead
+    assert out[0].text.startswith("[HALF-TIME] The match notes:") and "Luton pressed high" in out[0].text
+
+
+def test_the_talk_is_ready_before_the_whistle(cfg):
+    talk = {"went_well": "The goal", "problem": "", "do_this": "", "move": "none", "topic": "other", "compared": ""}
+
+    async def scenario(score_changes):
+        buddy = follow_a_match(cfg, FakeBrains(watching=look_answer(clock="45:20"), talk=talk))
+        now = time.monotonic()
+        for i in range(2):
+            buddy.memory.add_story(now - 30 + i, now - 20 + i, "Luton pressed high.")
+        buddy.keeper.note_clock(43 * 60 + 5, now)
+        buddy._prepare_talk(now)
+        buddy._prepare_talk(now)
+        await asyncio.sleep(0.05)
+        assert buddy.brains.count("half-time talk") == 1
+        if score_changes:
+            buddy.keeper.score = (2, 0)
+        await buddy._match_talk("half_time")
+        return buddy.brains.count("half-time talk")
+
+    assert asyncio.run(scenario(False)) == 1  # said straight away
+    assert asyncio.run(scenario(True)) == 2  # a late goal: think again
+
+
+def test_a_new_match_starts_fresh_and_the_old_one_is_saved(cfg, tmp_path):
+    async def scenario():
+        nb = Notebook(tmp_path / "learned.json")
+        buddy = follow_a_match(cfg, FakeBrains(), notebook=nb)
+        now = time.monotonic()
+        for i in range(3):
+            buddy.memory.add_story(now + i, now + i + 1, "Something.")
+        buddy.memory.add_play(Play(now - 20, now - 15, "Nelson held it", topic="hesitating", checked=True))
+        buddy.scores._use(seen(0, 0, "0:15", teams=("ARS", "LUT"), side="away"), False)
+        buddy.finish()
+        return buddy, nb
+
+    buddy, nb = asyncio.run(scenario())
+    assert [m["result"] for m in nb.matches] == ["LUT 1-0 CAR"] and nb.matches[0]["problems"] == {"hesitating": 1}
+    assert buddy.memory.story == [] and buddy.keeper.text() == "ARS 0-0 LUT"
+    assert buddy.memory.last_look_t == pytest.approx(time.monotonic(), abs=3)  # not the menus before kick-off
+
+
+# -- pauses ----------------------------------------------------------------------------------------
+@pytest.mark.parametrize("screen, wanted, expected", [("pause_menu", True, 1), ("pause_menu", False, 0), ("other_menu", True, 0)])
+def test_a_word_when_you_pause(cfg, screen, wanted, expected):
+    cfg.stream.talk_on_pause = wanted
+
+    async def scenario():
+        buddy = follow_a_match(cfg, FakeBrains(score=score_answer(0, 0, screen=screen, visible=False)), is_paused=lambda: True)
+        buddy.coach.last_remark = -1e9
+        buddy._session = FakeSession()
+        buddy.memory.add_story(time.monotonic() - 9, time.monotonic() - 2, "Nelson lost it on the edge of the box.")
+        await buddy._on_pause()
+        return cues(buddy)
+
+    out = asyncio.run(scenario())
+    assert len(out) == expected and all(c.text.startswith("[PAUSED]") and "Nelson lost it" in c.text for c in out)
+
+
+# -- questions and reactions --------------------------------------------------------------------------
+class ToolSession(FakeSession):
+    def __init__(self):
+        super().__init__()
+        self.responses = []
+
+    async def send_tool_response(self, function_responses):
+        self.responses.extend(function_responses)
+
+
+def ask_tool(buddy, name, **args):
+    session = ToolSession()
+    asyncio.run(buddy._answer_tool_call(session, types.FunctionCall(id="c", name=name, args=args)))
+    return session.responses[0]
+
+
+def test_match_facts_include_the_last_few_seconds(cfg):
+    buddy = follow_a_match(cfg, FakeBrains(watching=look_answer([play_answer(5, 10)])))
+    facts = ask_tool(buddy, FACTS_TOOL).response
+    assert "LUT 1-0 CAR" in facts["match"] and "Nelson lost it" in facts["match"]
+    assert facts["play_studied_up_to"] == "just now" and "analyst" not in facts
+
+
+def test_match_facts_are_honest_when_the_analyst_is_out(cfg):
+    buddy = follow_a_match(cfg, FakeBrains())
+    buddy.brains.state, buddy.brains.state_text = "offline", "Today's free limit is used up."
+    facts = ask_tool(buddy, FACTS_TOOL).response
+    assert "free limit is used up" in facts["analyst"] and "Be open about that" in facts["note"]
+    cfg.analyst.enabled = False
+    assert ask_tool(make_buddy(cfg), FACTS_TOOL).response["analyst"] == "off"
+
+
+def test_how_to_gives_buttons_for_your_controller(cfg):
+    cfg.ai.controller = "playstation"
+    got = ask_tool(make_buddy(cfg), HOW_TO_TOOL, situation="hesitating").response
+    assert "R1 + Cross" in got["buttons"] and got["know_how"]
+
+
+def test_reactions_count_for_the_kind_of_advice(cfg, tmp_path):
+    nb = Notebook(tmp_path / "learned.json")
+    buddy = make_buddy(cfg, notebook=nb)
+    now = time.monotonic()
+    remark = type("R", (), {"topic": "hesitating"})()
+    buddy._last_remark = (remark, now)
+    buddy.feedback("Slow it down, mate", liked=False)
+    assert nb.weight("hesitating") == -1 and nb.notes[-1]["kind"] == "disliked"
+    buddy.say("[GOAL] x")
+    assert "steer away from that kind" in cues(buddy)[0].text  # passed on with the next message, not said out loud
+    buddy._last_remark = (remark, now)
+    resp = ask_tool(buddy, REMEMBER_TOOL, note="Loves a one-two", kind="liked")
+    assert resp.response == {"saved": True} and resp.scheduling == types.FunctionResponseScheduling.SILENT
+    assert nb.weight("hesitating") == 0
+
+
+def test_a_broken_helper_restarts_without_taking_the_voice_down(cfg, monkeypatch):
+    async def broken(self):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(ScoreWatch, "run", broken)
+
+    async def scenario():
+        client = FakeClient()
+        buddy = make_buddy(cfg, client=client)
+        task = asyncio.create_task(buddy.run_forever())
+        await asyncio.sleep(0.5)
+        alive = not task.done() and len(client.sessions) == 1
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        return alive
+
+    assert asyncio.run(scenario())

@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import json
 import os
 import threading
 import time
@@ -14,10 +15,9 @@ from pitchside.cards import FrameBuffer
 from pitchside.config import Config, load, save, update_text
 from pitchside.engine import Engine, friendly_error
 from pitchside.events import EventDetector, EventKind, GameEvent
-from pitchside.session import SCORE_CUE
 from pitchside.shortcuts import shortcut_env
 
-from helpers import draw_score, pitch
+from helpers import draw_score, pitch, score_answer
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -25,10 +25,11 @@ ROOT = Path(__file__).resolve().parent.parent
 class FakeCapture(threading.Thread):
     """Stands in for CaptureThread: feeds fake frames, can fire events."""
 
-    def __init__(self, capture_cfg, events_cfg, buffer: FrameBuffer, on_event, on_error=None, on_metrics=None):
+    def __init__(self, capture_cfg, events_cfg, buffer: FrameBuffer, on_event, on_error=None, on_metrics=None,
+                 footage=None, checked=False):
         super().__init__(daemon=True)
-        self.buffer, self.on_event, self.on_metrics = buffer, on_event, on_metrics
-        self.detector = EventDetector(events_cfg)
+        self.buffer, self.on_event, self.on_metrics, self.footage = buffer, on_event, on_metrics, footage
+        self.detector = EventDetector(events_cfg, checked=checked)
         self.ready = threading.Event()
         self.failed = None
         self.backend_name = "fake"
@@ -40,7 +41,11 @@ class FakeCapture(threading.Thread):
         step = 0
         while not self._halt.is_set():
             frame = draw_score(pitch(step), "0 - 0")
-            self.buffer.add(time.monotonic(), frame, frame[30:80, 100:300])
+            now = time.monotonic()
+            self.buffer.add(now, frame)
+            self.detector.update(frame, now)
+            if self.footage is not None:
+                self.footage.add(now, frame)
             if self.on_metrics:
                 self.on_metrics(self.detector)
             step += 1
@@ -92,7 +97,7 @@ class EchoSession:
     async def send_realtime_input(self, **kw):
         if "text" in kw:
             self.texts.append(kw["text"])
-            if kw["text"] == SCORE_CUE:
+            if kw["text"].startswith("[GOAL]"):
                 await self.q.put(
                     types.LiveServerMessage(
                         server_content=types.LiveServerContent(
@@ -115,9 +120,19 @@ class EchoSession:
 
 
 class Client:
+    """The voice, plus a score reader that sees 0-0 first and 1-0 from then on."""
+
     def __init__(self):
-        self.aio = self
-        self.live = self
+        self.aio = self.live = self.models = self
+        self.reads = 0
+
+    async def generate_content(self, model, contents, config):
+        assert "read the scoreboard" in config.system_instruction
+        self.reads += 1
+        data = score_answer(0 if self.reads == 1 else 1, 0, side="home", box=[250, 100, 550, 150])
+        return types.GenerateContentResponse(
+            candidates=[types.Candidate(content=types.Content(role="model", parts=[types.Part(text=json.dumps(data))]))]
+        )
 
     @contextlib.asynccontextmanager
     async def connect(self, model, config):
@@ -157,15 +172,16 @@ def test_engine_live_session_end_to_end():
 
     engine = Engine(cfg, client=Client(), audio_factory=audio_factory, capture_factory=FakeCapture)
     engine.start()
-    msgs = drain(engine, 3, until=lambda m: m[0] == "status" and m[1] == "live")
+    msgs = drain(engine, 6, until=lambda m: m[0] == "score")
     assert ("capture", "fake", None) in msgs
     assert any(m[0] == "status" and m[1] == "live" for m in msgs)
+    assert msgs[-1] == ("score", "LUT 0-0 CAR", None)
+    assert any(m[0] == "score_box" for m in msgs)
     assert engine.mic_level() == 0.5
-    wait_for_frames(engine)
 
     FakeCapture.last.on_event(GameEvent(EventKind.SCORE_CHANGED, time.monotonic()))
     msgs = drain(engine, 4, until=lambda m: m[:2] == ("line", "ai"))
-    assert ("line", "event", "Scoreboard changed") in msgs
+    assert ("line", "event", "Goal. LUT 1-0 CAR") in msgs or ("line", "event", "Goal! LUT 1-0 CAR") in msgs
     assert ("line", "ai", "Goal!") in msgs
     assert any(m[0] == "image" and m[2] == "goal card" for m in msgs)
     assert audio["spk"].data
@@ -173,6 +189,7 @@ def test_engine_live_session_end_to_end():
     engine.stop()
     msgs = drain(engine, 3, until=lambda m: m[0] == "status" and m[1] in ("stopped", "error"))
     assert msgs[-1] == ("status", "stopped", "Stopped")
+    assert any(m[0] == "line" and "1 goal read from the scoreboard" in m[2] for m in msgs if m[2])
     engine.join(2)
     assert not engine.running and audio["mic"].closed
 
@@ -272,20 +289,28 @@ def test_gui_opens_and_runs_a_session():
     try:
         app.cfg.ai.api_key = "test"
         app._load_config = lambda: app.cfg
+        app.save_config = lambda cfg: None
         app.toggle_live()
         end = time.monotonic() + 4
         while time.monotonic() < end and app.status_pill.cget("text").strip() != "Live":
             app.update()
             time.sleep(0.02)
         assert app.status_pill.cget("text").strip() == "Live"
-        wait_for_frames(app.engine)
+        end = time.monotonic() + 6
+        while time.monotonic() < end and app.score_label.cget("text") != "LUT 0-0 CAR":
+            app.update()
+            time.sleep(0.02)
+        assert app.score_label.cget("text") == "LUT 0-0 CAR"
         FakeCapture.last.on_event(GameEvent(EventKind.SCORE_CHANGED, time.monotonic()))
         end = time.monotonic() + 4
         while time.monotonic() < end and "Goal!" not in app.convo.get("1.0", "end"):
             app.update()
             time.sleep(0.02)
         assert "Goal!" in app.convo.get("1.0", "end")
+        assert app.score_label.cget("text") == "LUT 1-0 CAR"
         assert app._preview_image is not None
+        app._handle("analyst", "limited", "Today's free limit for Gemini 3.6 Flash is used up.")
+        assert "free limit" in app.analyst_label.cget("text")
         app.toggle_live()  # stop
         end = time.monotonic() + 4
         while time.monotonic() < end and app.engine is not None:
@@ -301,5 +326,38 @@ def test_gui_opens_and_runs_a_session():
         app._refresh_names()
         assert "Pierre" in app.subtitle.cget("text") and "Boss" in app.subtitle.cget("text")
         assert not errors
+    finally:
+        app.destroy()
+
+
+def test_every_setting_in_the_window_is_saved(tmp_path):
+    pytest.importorskip("tkinter")
+    pytest.importorskip("customtkinter")
+    if not os.environ.get("DISPLAY") and os.name != "nt":
+        pytest.skip("no display")
+    from pitchside import gui
+
+    p = tmp_path / "config.toml"
+    p.write_text((ROOT / "config.example.toml").read_text())
+    app = gui.PitchsideApp(p)
+    try:
+        before = load(p)
+        app.open_settings()
+        app.update()
+        window = next(w for w in app.winfo_children() if isinstance(w, gui.SettingsWindow))
+        window._save()
+        app.update()
+        assert load(p) == before  # opening Settings and pressing Save changes nothing by itself
+
+        app.open_calibrate()
+        app.update()
+        window = next(w for w in app.winfo_children() if isinstance(w, gui.CalibrateWindow))
+        window.box = [0.1, 0.05, 0.05, 0.04]
+        window._save()
+        assert load(p).events.score_box == [0.1, 0.05, 0.05, 0.04] and not load(p).events.find_score_box
+        app.open_calibrate()
+        app.update()
+        next(w for w in app.winfo_children() if isinstance(w, gui.CalibrateWindow))._automatic()
+        assert load(p).events.score_box == [] and load(p).events.find_score_box
     finally:
         app.destroy()

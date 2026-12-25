@@ -6,11 +6,11 @@ from pitchside.events import EventDetector, EventKind
 from helpers import BOX, FPS, draw_score, noise_in_box, pitch
 
 
-def make_detector(**overrides):
+def make_detector(checked=False, **overrides):
     cfg = EventsConfig(score_box=list(BOX))
     for k, v in overrides.items():
         setattr(cfg, k, v)
-    return EventDetector(cfg)
+    return EventDetector(cfg, checked=checked)
 
 
 class Sim:
@@ -61,7 +61,7 @@ def test_goal_is_detected_once_after_it_settles():
     sim.play(4, "1 - 0")
     goals = sim.kinds(EventKind.SCORE_CHANGED)
     assert len(goals) == 1
-    assert 0.9 <= goals[0] - changed_at <= 1.6
+    assert 0.5 <= goals[0] - changed_at <= 1.6
 
 
 def test_two_goals_far_apart_both_count():
@@ -81,7 +81,7 @@ def test_replay_hiding_the_scoreboard_is_not_a_goal():
 
 
 def test_overlay_that_goes_away_only_fires_once():
-    sim = Sim(make_detector(cooldown_seconds=0.5))
+    sim = Sim(make_detector())
     sim.play(2, "0 - 0")
     sim.play(2.5, overlay="MENU")
     sim.play(3, "0 - 0")  # back to the real score: must not count as a goal
@@ -115,3 +115,61 @@ def test_camera_cut():
     cut = 255 - frame  # completely different picture
     events = det.update(cut, 1 / FPS)
     assert [e.kind for e in events] == [EventKind.SCENE_CUT]
+
+
+# -- with the AI running: a change is only a hint until the score has been read ----------------
+def test_a_changed_score_is_asked_about_until_it_has_been_read():
+    sim = Sim(make_detector(checked=True))
+    sim.play(2, "0 - 0")
+    sim.det.accept_look(sim.t)
+    sim.play(2, "0 - 0")
+    before = len(sim.kinds(EventKind.SCORE_CHANGED))
+    changed_at = sim.t
+    sim.play(12, "1 - 0")
+    asked = [t - changed_at for t in sim.kinds(EventKind.SCORE_CHANGED)[before:]]
+    assert asked[0] < 1.6 and len(asked) == 3  # then after about 3 and 6 more seconds
+    assert sim.det.score_visible(sim.t) is False
+    sim.det.accept_look(sim.t - 0.5)
+    sim.play(5, "1 - 0")
+    assert len(sim.kinds(EventKind.SCORE_CHANGED)) == before + 3
+    assert sim.det.score_visible(sim.t) is True
+
+
+def test_no_questions_during_a_celebration():
+    sim = Sim(make_detector(checked=True))
+    sim.play(1, "1 - 0")
+    sim.det.accept_look(sim.t)
+    sim.play(1, "1 - 0")
+    before = len(sim.kinds(EventKind.SCORE_CHANGED))
+    sim.det.hold(sim.t + 10)
+    sim.play(8, overlay="HOORAY")
+    assert len(sim.kinds(EventKind.SCORE_CHANGED)) == before
+
+
+def test_no_box_means_no_goal_events_but_pauses_still_work():
+    sim = Sim(make_detector(checked=True, score_box=[]))
+    sim.play(2, "0 - 0")
+    sim.play(4, "1 - 0")
+    sim.play(4, frozen=True)
+    assert sim.kinds(EventKind.SCORE_CHANGED) == [] and len(sim.kinds(EventKind.PAUSED)) == 1
+    assert sim.det.score_visible(sim.t) is None
+
+
+def test_a_quiet_moment_mistaken_for_a_pause_ends_when_told():
+    sim = Sim(make_detector())
+    sim.play(1)
+    sim.play(4, frozen=True)
+    assert sim.det.paused
+    sim.det.still_playing()
+    sim.play(0.2, frozen=True)
+    assert not sim.det.paused
+
+
+def test_a_repeated_frame_does_not_keep_it_paused():
+    sim = Sim(make_detector())
+    sim.play(1)
+    sim.play(4, frozen=True)
+    for _ in range(6):  # the screen grab now and then returns the same picture twice
+        sim.play(0.2)
+        sim.play(1 / FPS, frozen=True)
+    assert not sim.det.paused

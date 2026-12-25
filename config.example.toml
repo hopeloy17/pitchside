@@ -9,15 +9,16 @@ voice = "Kore"
 # Better: leave this empty and set the GEMINI_API_KEY environment variable.
 # config.toml is in .gitignore so it won't be committed, but be careful anyway.
 api_key = ""
-# Anything you want your buddy to know, e.g. "I support Arsenal. Be a bit cheeky."
+# About you and how you play, in your own words. Both AIs read this, so be specific:
+# which team you play as, your formation, what you struggle with.
 persona = ""
-# "default", "low", "medium" or "high". "low" is cheaper but reads the scoreboard worse.
+# "default", "low", "medium" or "high". "low" is cheaper but reads the screen worse.
 media_resolution = "default"
 # What you call the AI (it answers to this name), and what it calls you.
 # You can also change both by voice: "call yourself Pierre", "call me Boss".
 name = "Pitchside"
 user_name = ""
-# "hype" = hype man who celebrates goals and gives tips; "calm" = calm coach.
+# "hype" = hype man who knows the game; "calm" = calm coach.
 style = "hype"
 # Which buttons tips name: "xbox" or "playstation".
 controller = "xbox"
@@ -29,65 +30,77 @@ accent = "French"
 backend = "auto"
 # 0 = main monitor, 1 = second monitor.
 monitor = 0
-# Local goal/pause checks per second. This runs on your PC and costs nothing.
+# Local checks per second for goals and pauses. This runs on your PC and costs nothing.
 detect_fps = 15
-# Longest side of images sent to the AI.
+# Longest side of images sent to the voice.
 send_size = 768
 
 [stream]
-# Seconds between background screenshots sent to the AI (1.0 or more).
+# Seconds between background screenshots sent to the voice (1.0 or more).
 # Lower = more aware of the match, but more expensive.
 ambient_every_seconds = 2.0
-# At most one unprompted tip or look-back this often, and only when the match
-# analyst is confident about what happened. 0 = only when you ask.
-tips_every_seconds = 120
-# Give a quick review when you pause the game.
+# At most one unprompted tip or look-back this often, and only after it has been
+# double-checked against the footage. 0 = only when you ask.
+tips_every_seconds = 90
+# Say something about the match when you pause the game.
 talk_on_pause = false
 
 [events]
 # Where the score is: [left, top, width, height] as fractions of the screen.
-# Set this with:  python -m pitchside calibrate
-score_box = [0.105, 0.045, 0.045, 0.035]
+# Leave it empty: Pitchside finds it by itself when a match starts.
+score_box = []
+# Look for it again in every match, because some competitions put it in a slightly
+# different place. Marking it by hand (python -m pitchside calibrate) turns this off.
+find_score_box = true
 # Run `python -m pitchside watch --debug` to see these numbers live and tune them.
 # % of the score box that must change to count as a new score.
 score_change_threshold = 3.0
 # % change between checks below which the score box counts as still.
 # Raise it if your scoreboard is see-through and the pitch shows behind it.
 score_still_threshold = 1.0
-# Seconds the new score must stay still (filters out replays).
-score_stable_seconds = 1.0
+# Seconds the new score must stay still before it's read (filters out replays).
+score_stable_seconds = 0.6
 # Whole-screen change (0-255) that counts as a camera cut.
 scene_cut_threshold = 30
 # Seconds of frozen screen that count as paused, and how still "frozen" is (0-255).
 pause_seconds = 2.5
 pause_threshold = 1.0
-cooldown_seconds = 8
+
+[analyst]
+# The match analyst watches short video clips of your play and reads the score.
+# false = the voice only has its own small screenshots, so no advice on plays.
+enabled = true
+# "auto"  = the quick model watches all the time; the smart ones double-check advice
+#           and study goals. Made to fit Google's free limits.
+# "smart" = the smart models do everything. Needs billing turned on at Google.
+# "cheap" = the quick model does everything.
+mode = "auto"
+quick_model = "gemini-3.5-flash-lite"
+# Tried in this order. Each has its own free daily limit.
+smart_models = ["gemini-3.8-flash", "gemini-3.6-flash"]
+# The longest it goes without studying play (15 to 80). It also looks when play stops.
+every_seconds = 40
+# Watch a play a second time before giving advice on it.
+double_check = true
+# A short team talk at half-time and full-time.
+match_talks = true
+
+[learning]
+# Remember what you liked, what annoyed you, how you play and how matches went.
+enabled = true
 
 [audio]
 # Device number or part of its name. Run `python -m pitchside devices` to list them.
 # Empty = Windows default.
 input_device = ""
 output_device = ""
-# Turn on if you use speakers instead of headphones.
+# Turn on if you use speakers and the AI still hears itself. You can't interrupt it then.
 mute_mic_while_ai_speaks = false
 # Filters out clicks, taps and background noise so only your voice gets through:
 # "strong", "normal" or "off".
 mic_filter = "strong"
 # Talking over the AI makes it stop and listen. false = it always finishes.
 allow_interrupt = true
-
-[analyst]
-# A second Gemini model that studies the last half minute of play before
-# anything is said about it. false = the voice only has its own snapshots.
-enabled = true
-# "gemini-3.6-flash" (smart) or "gemini-3.5-flash-lite" (cheaper).
-model = "gemini-3.6-flash"
-# How often it studies play. Each look costs a little, like a short request.
-every_seconds = 40
-# How far back each look goes, and how many screenshots it uses.
-span_seconds = 30
-frames = 10
-
-[learning]
-# Remember what you liked, what annoyed you, and how you play, for next time.
-enabled = true
+# Takes the sound your PC is playing (FIFA's commentators, the crowd, the AI itself)
+# out of your mic, like a phone on speaker does. Windows only.
+echo_filter = true

@@ -10,6 +10,8 @@ import cv2
 import numpy as np
 
 BUFFER_WIDTH = 960  # frames kept in memory are shrunk to this width
+STRIP_HEIGHT = 0.17  # the top of the screen, where FIFA keeps the scoreboard
+STRIP_WIDTH = 1920
 
 
 def resize_long_side(frame: np.ndarray, long_side: int) -> np.ndarray:
@@ -29,61 +31,63 @@ def encode_jpeg(frame_bgr: np.ndarray, long_side: int = 768, quality: int = 80) 
     return buf.tobytes()
 
 
+def expand_box(box, sx: float, sy: float):
+    """Grow a fractional box around its centre, staying on screen."""
+    left, top, w, h = box
+    cx, cy = left + w / 2, top + h / 2
+    nw, nh = min(1.0, w * sx), min(1.0, h * sy)
+    nl = min(max(0.0, cx - nw / 2), 1.0 - nw)
+    nt = min(max(0.0, cy - nh / 2), 1.0 - nh)
+    return [nl, nt, nw, nh]
+
+
 @dataclass
 class BufferedFrame:
     t: float
-    frame: np.ndarray  # BGR, BUFFER_WIDTH wide
-    score_crop: np.ndarray  # BGR, full resolution
+    frame: np.ndarray  # BGR, at most BUFFER_WIDTH wide
+    strip: np.ndarray  # BGR, the top of the screen at (nearly) full size
+
+    def scoreboard(self, box=None) -> np.ndarray:
+        """The scoreboard, sharp: around the known score box, or the top-left corner."""
+        h, w = self.strip.shape[:2]
+        if not box:
+            return self.strip[:, : max(1, int(w * 0.45))]
+        left, top, bw, bh = expand_box(box, 4.5, 1.8)
+        x0, x1 = int(left * w), int((left + bw) * w)
+        y0, y1 = int(top / STRIP_HEIGHT * h), int((top + bh) / STRIP_HEIGHT * h)
+        crop = self.strip[max(0, y0) : max(y0 + 1, min(y1, h)), max(0, x0) : max(x0 + 1, min(x1, w))]
+        return crop if crop.size else self.strip
 
 
 class FrameBuffer:
     """The last few seconds of frames, shared between the capture thread and the AI sender."""
-
-    TIMELINE_EVERY = 2.5  # seconds between frames kept for the match analyst
-    TIMELINE_SECONDS = 60.0
-    TIMELINE_WIDTH = 768
 
     def __init__(self, seconds: float = 3.0, keep_every: float = 0.2):
         self.seconds = seconds
         self.keep_every = keep_every
         self._frames: deque[BufferedFrame] = deque()
         self._latest: BufferedFrame | None = None
-        self._timeline: deque[tuple[float, np.ndarray]] = deque()
         self._lock = threading.Lock()
 
-    def add(self, t: float, frame_bgr: np.ndarray, score_crop: np.ndarray) -> None:
+    def add(self, t: float, frame_bgr: np.ndarray) -> BufferedFrame:
         h, w = frame_bgr.shape[:2]
         small = frame_bgr if w <= BUFFER_WIDTH else cv2.resize(
             frame_bgr, (BUFFER_WIDTH, round(h * BUFFER_WIDTH / w)), interpolation=cv2.INTER_AREA
         )
-        item = BufferedFrame(t, small, score_crop.copy())
+        strip = frame_bgr[: max(1, int(h * STRIP_HEIGHT))]
+        strip = strip.copy() if w <= STRIP_WIDTH else resize_long_side(strip, STRIP_WIDTH)
+        item = BufferedFrame(t, small, strip)
         with self._lock:
             self._latest = item
             if not self._frames or t - self._frames[-1].t >= self.keep_every:
                 self._frames.append(item)
             while self._frames and t - self._frames[0].t > self.seconds:
                 self._frames.popleft()
-            if not self._timeline or t - self._timeline[-1][0] >= self.TIMELINE_EVERY:
-                self._timeline.append((t, resize_long_side(small, self.TIMELINE_WIDTH)))
-            while self._timeline and t - self._timeline[0][0] > self.TIMELINE_SECONDS:
-                self._timeline.popleft()
+        return item
 
     def latest(self) -> BufferedFrame | None:
         with self._lock:
             return self._latest
-
-    def timeline_frames(self, span: float, count: int) -> list[tuple[float, np.ndarray]]:
-        """About `count` frames spread evenly over the last `span` seconds, oldest first."""
-        with self._lock:
-            items = list(self._timeline)
-        if not items:
-            return []
-        end = items[-1][0]
-        items = [it for it in items if end - it[0] <= span]
-        if len(items) <= count:
-            return items
-        step = (len(items) - 1) / (count - 1)
-        return [items[round(i * step)] for i in range(count)]
 
     def at(self, t: float) -> BufferedFrame | None:
         """Frame closest to time t."""
@@ -123,7 +127,7 @@ CARD_LAYOUT_TEXT = (
 )
 
 
-def make_event_card(buffer: FrameBuffer, now: float, width: int = 768) -> np.ndarray | None:
+def make_event_card(buffer: FrameBuffer, now: float, width: int = 768, box=None) -> np.ndarray | None:
     """One image showing the last second of play plus a zoomed scoreboard.
 
     Gemini Live takes at most one image per second, so instead of sending
@@ -144,7 +148,7 @@ def make_event_card(buffer: FrameBuffer, now: float, width: int = 768) -> np.nda
         tile = _fit_tile(item.frame, tw, th)
         _label(tile, text)
         tiles.append(tile)
-    score = _fit_tile(latest.score_crop, tw, th)
+    score = _fit_tile(latest.scoreboard(box), tw, th)
     _label(score, "scoreboard")
     tiles.append(score)
     top = np.hstack(tiles[:2])

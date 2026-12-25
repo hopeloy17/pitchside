@@ -4,7 +4,9 @@ import math
 
 import numpy as np
 
-from pitchside.audio import FRAME_BYTES, MIC_RATE, SpeechGate, level_from_pcm
+import pytest
+
+from pitchside.audio import FRAME_BYTES, MIC_RATE, EchoFilter, SpeechGate, level_from_pcm
 
 
 def frames(signal: np.ndarray) -> list[bytes]:
@@ -73,3 +75,38 @@ def test_filter_off_passes_everything():
 def test_level_meter():
     assert level_from_pcm(bytes(960)) == 0.0
     assert 0.5 < level_from_pcm(loud_voice_like(0.03).astype(np.int16).tobytes()) <= 1.0
+
+
+# -- the echo filter ----------------------------------------------------------------------
+def test_echo_filter_takes_out_what_the_pc_plays():
+    pytest.importorskip("livekit")
+    echo = EchoFilter(listener=None)
+    rng = np.random.default_rng(5)
+    noise = rng.normal(0, 1, size=MIC_RATE * 6)
+    played = np.convolve(noise, np.ones(6) / 6, mode="same")  # crowd-like
+    played = played / np.abs(played).max() * 12000
+    heard = np.concatenate([np.zeros(480), played])[: len(played)] * 0.4  # 30 ms later, from the speakers
+    out = bytearray()
+    for i in range(0, len(played) - 480 + 1, 480):
+        echo.feed(played[i : i + 480].astype(np.int16).tobytes())
+        out += echo.clean(heard[i : i + 480].astype(np.int16).tobytes())
+    left = np.frombuffer(bytes(out), np.int16)[MIC_RATE * 3 :].astype(float)
+    before = heard[MIC_RATE * 3 :]
+    assert 20 * math.log10(np.sqrt((left**2).mean() + 1) / np.sqrt((before**2).mean())) < -15  # dB
+
+
+def test_without_an_echo_filter_the_mic_still_works():
+    class Broken:
+        def __init__(self, sink, gave_up):
+            self.gave_up = gave_up
+
+        def start(self):
+            self.gave_up("no loopback device")
+
+        def stop(self):
+            pass
+
+    echo = EchoFilter(listener=Broken)
+    pcm = loud_voice_like(0.03).astype(np.int16).tobytes()
+    assert echo.clean(pcm) == pcm and not echo.running and echo.problem
+    echo.close()

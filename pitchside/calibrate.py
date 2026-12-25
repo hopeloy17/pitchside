@@ -20,10 +20,8 @@ def format_box(box) -> str:
     return "score_box = [" + ", ".join(f"{v:.4f}" for v in box) + "]"
 
 
-def set_score_box(text: str, box) -> str:
-    """Return config text with score_box set, keeping everything else."""
-    line = format_box(box)
-    pattern = re.compile(r"^[ \t]*score_box[ \t]*=.*$", re.MULTILINE)
+def _set_line(text: str, key: str, line: str) -> str:
+    pattern = re.compile(rf"^[ \t]*{key}[ \t]*=.*$", re.MULTILINE)
     if pattern.search(text):
         return pattern.sub(line, text, count=1)
     header = re.compile(r"^\[events\][ \t]*$", re.MULTILINE)
@@ -32,6 +30,11 @@ def set_score_box(text: str, box) -> str:
         return text[: m.end()] + "\n" + line + text[m.end():]
     sep = "" if text.endswith("\n") or not text else "\n"
     return text + sep + "\n[events]\n" + line + "\n"
+
+
+def set_score_box(text: str, box) -> str:
+    """Return config text with the box set by hand, keeping everything else."""
+    return _set_line(_set_line(text, "score_box", format_box(box)), "find_score_box", "find_score_box = false")
 
 
 def box_from_selection(x: int, y: int, w: int, h: int, scale: float, frame_w: int, frame_h: int):

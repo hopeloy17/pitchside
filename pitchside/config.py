@@ -23,7 +23,8 @@ class AIConfig:
     voice: str = "Kore"
     # Leave empty and set the GEMINI_API_KEY environment variable instead (safer).
     api_key: str = ""
-    # Extra instructions added to the built-in persona, e.g. "Support Arsenal."
+    # About you and how you play, in your own words. The voice and the match
+    # analyst both read this, e.g. "I'm Arsenal. I rush my passes near the box."
     persona: str = ""
     # Detail level for images: "default", "low", "medium" or "high".
     # "low" costs less but the AI may struggle to read the scoreboard.
@@ -57,27 +58,30 @@ class StreamConfig:
     # Seconds between "background" frames sent to the AI so it keeps up with
     # the match. Lower = more aware but more expensive. Never below 1.0.
     ambient_every_seconds: float = 2.0
-    # At most one unprompted tip or look-back this often, and only when the
-    # match analyst is confident about what happened. 0 = only when you ask.
-    tips_every_seconds: float = 120.0
-    # Give a quick review when you pause the game.
+    # At most one unprompted tip or look-back this often, and only after it has
+    # been double-checked against the footage. 0 = only when you ask.
+    tips_every_seconds: float = 90.0
+    # Say something about the match when you pause the game.
     talk_on_pause: bool = False
 
 
 @dataclass
 class EventsConfig:
     # Box around the two score numbers in the scoreboard, as fractions of the
-    # screen: [left, top, width, height]. Run `python -m pitchside calibrate`
-    # to set it. Keep the match clock OUT of the box.
-    score_box: list = field(default_factory=lambda: [0.105, 0.045, 0.045, 0.035])
+    # screen: [left, top, width, height]. Empty = Pitchside finds it by itself
+    # when a match starts. Keep the match clock OUT of the box if you set it.
+    score_box: list = field(default_factory=list)
+    # Look for it again in every match, because some competitions put it in a
+    # slightly different place. Turned off when you mark it by hand.
+    find_score_box: bool = True
     # Percent of the score box's pixels that must differ from the last score
     # to count as a new score.
     score_change_threshold: float = 3.0
     # The score box counts as "still" when less than this percent of it changes
     # between checks. Raise it if the scoreboard is see-through.
     score_still_threshold: float = 1.0
-    # The new score must stay still this long before it counts (filters replays).
-    score_stable_seconds: float = 1.0
+    # The box must stay still this long before the score is read (filters replays).
+    score_stable_seconds: float = 0.6
     # Whole-screen change (0-255 average) between two checks that counts as a
     # camera cut, such as the start of a replay.
     scene_cut_threshold: float = 30.0
@@ -85,22 +89,28 @@ class EventsConfig:
     pause_seconds: float = 2.5
     # Whole-screen movement below this counts as "frozen".
     pause_threshold: float = 1.0
-    # Minimum seconds between two events of the same kind.
-    cooldown_seconds: float = 8.0
 
 
 @dataclass
 class AnalystConfig:
-    # A second Gemini model that studies the last half minute of play before
-    # anything is said about it. Off = the voice only has its own snapshots.
+    # The match analyst watches video clips of your play and reads the score.
+    # Off = the voice only has its own small screenshots: no advice on plays.
     enabled: bool = True
-    # "gemini-3.6-flash" (smart) or "gemini-3.5-flash-lite" (cheaper).
-    model: str = "gemini-3.6-flash"
-    # How often it studies play. Each look costs a little, like a short request.
+    # Who does the work:
+    # "auto"  = the quick model watches all the time, the smart ones double-check
+    #           advice and study goals. Fits Google's free limits.
+    # "smart" = the smart models do everything (needs billing turned on).
+    # "cheap" = the quick model does everything.
+    mode: str = "auto"
+    quick_model: str = "gemini-3.5-flash-lite"
+    # Tried in this order. Each has its own free daily limit.
+    smart_models: list = field(default_factory=lambda: ["gemini-3.8-flash", "gemini-3.6-flash"])
+    # The longest it goes without studying play. It also looks when play stops.
     every_seconds: float = 40.0
-    # How far back each look goes, and how many screenshots it uses.
-    span_seconds: float = 30.0
-    frames: int = 10
+    # Watch a play a second time before giving advice on it.
+    double_check: bool = True
+    # A short team talk at half-time and full-time.
+    match_talks: bool = True
 
 
 @dataclass
@@ -123,6 +133,9 @@ class AudioConfig:
     mic_filter: str = "strong"
     # Talking over the AI makes it stop and listen. Turn off so it always finishes.
     allow_interrupt: bool = True
+    # Takes the sound your PC is playing (FIFA's commentators, the crowd, the AI
+    # itself) out of your mic, like a phone on speaker does. Windows only.
+    echo_filter: bool = True
 
 
 @dataclass
@@ -145,6 +158,32 @@ class Config:
 
 class ConfigError(ValueError):
     pass
+
+
+# Before 0.5.0 this guess was written into everyone's config.toml. It was never a
+# real calibration, so it's treated as "not set".
+OLD_SCORE_BOX_GUESS = [0.105, 0.045, 0.045, 0.035]
+
+
+def _update_old_settings(data: dict) -> dict:
+    """Settings files written by earlier versions."""
+    data = {name: dict(values) if isinstance(values, dict) else values for name, values in data.items()}
+    events = data.get("events")
+    if isinstance(events, dict):
+        box = events.get("score_box")
+        if isinstance(box, list) and all(isinstance(v, (int, float)) for v in box):
+            if [round(v, 4) for v in box] == OLD_SCORE_BOX_GUESS:
+                events["score_box"] = []
+        if events.pop("cooldown_seconds", None) is not None and events.get("score_stable_seconds") == 1.0:
+            del events["score_stable_seconds"]  # the old default: the new one is quicker
+    analyst = data.get("analyst")
+    if isinstance(analyst, dict):
+        old = analyst.pop("model", None)
+        if "mode" not in analyst and isinstance(old, str) and "lite" in old:
+            analyst["mode"] = "cheap"
+        for gone in ("span_seconds", "frames"):
+            analyst.pop(gone, None)
+    return data
 
 
 def _apply(section_obj, values: dict, section_name: str) -> None:
@@ -171,13 +210,14 @@ def _apply(section_obj, values: dict, section_name: str) -> None:
 
 def validate(cfg: Config) -> None:
     box = cfg.events.score_box
-    if len(box) != 4 or not all(isinstance(v, (int, float)) for v in box):
-        raise ConfigError("[events] score_box must be four numbers: [left, top, width, height]")
-    left, top, width, height = box
-    if not (0 <= left < 1 and 0 <= top < 1 and 0 < width <= 1 and 0 < height <= 1):
-        raise ConfigError("[events] score_box values must be fractions between 0 and 1")
-    if left + width > 1 or top + height > 1:
-        raise ConfigError("[events] score_box goes off the edge of the screen")
+    if box:  # empty = find it automatically
+        if len(box) != 4 or not all(isinstance(v, (int, float)) for v in box):
+            raise ConfigError("[events] score_box must be four numbers: [left, top, width, height], or empty")
+        left, top, width, height = box
+        if not (0 <= left < 1 and 0 <= top < 1 and 0 < width <= 1 and 0 < height <= 1):
+            raise ConfigError("[events] score_box values must be fractions between 0 and 1")
+        if left + width > 1 or top + height > 1:
+            raise ConfigError("[events] score_box goes off the edge of the screen")
     if cfg.stream.ambient_every_seconds < 1.0:
         raise ConfigError("[stream] ambient_every_seconds can't be below 1.0 (Gemini Live takes 1 frame per second at most)")
     if cfg.capture.detect_fps <= 0:
@@ -190,10 +230,12 @@ def validate(cfg: Config) -> None:
         raise ConfigError("[stream] tips_every_seconds can't be negative (use 0 for off)")
     if cfg.audio.mic_filter not in ("strong", "normal", "off"):
         raise ConfigError('[audio] mic_filter must be "strong", "normal" or "off"')
-    if cfg.analyst.every_seconds < 15:
-        raise ConfigError("[analyst] every_seconds should be at least 15")
-    if not 3 <= cfg.analyst.frames <= 20:
-        raise ConfigError("[analyst] frames must be between 3 and 20")
+    if not 15 <= cfg.analyst.every_seconds <= 80:
+        raise ConfigError("[analyst] every_seconds should be between 15 and 80")
+    if cfg.analyst.mode not in ("auto", "smart", "cheap"):
+        raise ConfigError('[analyst] mode must be "auto", "smart" or "cheap"')
+    if not cfg.analyst.quick_model or not all(isinstance(m, str) and m for m in cfg.analyst.smart_models):
+        raise ConfigError("[analyst] quick_model and smart_models must be model names")
     if cfg.ai.style not in ("hype", "calm"):
         raise ConfigError('[ai] style must be "hype" or "calm"')
     if cfg.ai.controller not in ("xbox", "playstation"):
@@ -311,7 +353,7 @@ def load(path: str | os.PathLike | None = None) -> Config:
     p = Path(path) if path else Path("config.toml")
     if p.exists():
         with p.open("rb") as fh:
-            data = tomllib.load(fh)
+            data = _update_old_settings(tomllib.load(fh))
         for section_name, values in data.items():
             section = getattr(cfg, section_name, None)
             if section is None or not is_dataclass(section) or not isinstance(values, dict):

@@ -1,437 +1,548 @@
-"""The match analyst: a second Gemini model that studies the last half minute
-of play (a strip of screenshots in time order) and works out what actually
-happened before anything is said about it.
+"""The match analyst: watches video clips of the match and works out what
+actually happened, before anything is said about it.
 
-The voice model only sees one snapshot at a time, so on its own it tends to
-guess. The analyst gives it evidence: what happened, how sure it is, a key
-play worth looking back on, and repeated problems. CoachBrain then decides
-whether any of that is worth saying, and waits for a calm moment to say it.
+- look():   the quick model watches the latest stretch of play and takes notes.
+- check():  a smart model watches one play again, in more detail, and tries to
+            prove the note wrong. Only notes that survive are used as advice.
+- goal():   how a goal came about.
+- talk():   the substance of a half-time or full-time talk.
+
+Every note carries the real time of the play, worked out from the clip, so an
+answer that comes back late can't pass off an old play as a new one.
 """
 
 from __future__ import annotations
 
-import json
+import asyncio
 import logging
-import re
 import time
-from collections import deque
 from dataclasses import dataclass, field
 
+from .brains import Brains, NoVideo
 from .cards import FrameBuffer, encode_jpeg
+from .clips import FPS, Clip, Footage, render
 from .config import Config
-from .playbook import playbook_text
+from .match import Goal, MatchMemory, Play
+from .playbook import MOVES, TOPICS, label, tip_for, topic_guide
+from .scoreboard import SCREENS, parse_clock
 
 log = logging.getLogger("pitchside")
 
-PHASES = [
-    "attacking",
-    "building_up",
-    "defending",
-    "counter_attack_against",
-    "counter_attack_for",
-    "set_piece",
-    "replay_or_cutscene",
-    "menu_or_paused",
-    "unknown",
-]
-PATTERNS = [
-    "losing_ball",
-    "stuck_in_own_half",
-    "opponent_camping_in_our_half",
-    "hesitating_in_attack",
-    "slow_build_up_against_press",
-    "poor_chances",
-    "misplaced_passes",
-    "better_pass_available",
-    "defending_shape",
-    "none",
-]
-CALM_PHASES = {"set_piece", "replay_or_cutscene", "menu_or_paused"}
+SCREEN_NOTES = """\
+Reading the picture:
+- The scoreboard is top left, home team first. The match clock runs several times faster than real time.
+- The player controls one team; the notes say which, if it's known. The footballer they control has a
+  marker and his name above his head. The names at the bottom are the active footballers: home team on
+  the left, away team on the right.
+- The radar at the bottom centre shows where everyone is.
+- No scoreboard means a replay, a cutscene or a menu. That's nothing new, so leave it out."""
 
-SCHEMA = {
+LOOK_SYSTEM = """\
+You're the match analyst for someone playing FIFA 19 on PC. You watch a silent clip of the latest stretch
+of their match and take notes for a coach, who talks to them about it. A few sharp stills from the same
+clip come with it, because names, the clock and the radar are easier to read there.
+
+{screen_notes}
+
+Follow the ball from the start of the clip to the end: who has it, where, what they try, how it ends.
+
+story: two or three short sentences on what happened, with names and sides of the pitch, and how each
+move ended. Only what the clip shows.
+
+plays: moments worth a coach's attention, at most 4, and often none.
+- from, to: seconds in the clip where it starts and ends.
+- finished: true only if you see how it ends. If it's still going on when the clip stops, it's false;
+  you'll get the rest in the next clip.
+- what: what happened, with names and positions.
+- better: a better option you can see was there: which teammate was free, or where the space was. Leave
+  it empty if you can't see one. Never a general tip.
+- good: true if the player did this well.
+- topic: the situation from the list that it shows, or "other".
+- matters: 0 not worth mentioning, 1 minor, 2 worth bringing up, 3 it changed the match, or it's exactly
+  what this player is working on.
+
+ball_mostly and on_top are from the player's point of view.
+
+If you can't tell something, leave it out. A short true note is worth more than a page of guesses.
+
+Situations:
+{topics}"""
+
+CHECK_SYSTEM = """\
+You check a note about football footage before a coach says it out loud. The clip is from someone's
+FIFA 19 match. Notes are written fast and are often wrong about who had the ball, how the move ended, or
+what was really open. Watch the clip, try to prove the note wrong, and then decide.
+
+{screen_notes}
+
+verdict:
+- "right": the clip clearly shows it.
+- "fixed": the moment is there but some details were wrong, and your version is right.
+- "wrong": it didn't happen, or there's nothing in it worth a coach's word.
+- "cant_tell": the clip doesn't show it clearly enough.
+
+what_happened: the moment as you see it, one or two sentences, with names and positions.
+better: an option that was really on, as you see it: which teammate or which space, and where. Empty if
+there wasn't one. Sometimes they did the right thing and it just didn't come off.
+why: one short sentence. For something done well, what made it good.
+move: the move that would have done it, or "none" if this isn't about one particular move."""
+
+GOAL_SYSTEM = """\
+A goal has just been scored in someone's FIFA 19 match; that's confirmed from the scoreboard. The clip runs
+from the build-up to just after it. Work out how it came about, for a coach who talks to the player.
+
+{screen_notes}
+
+clear: true only if the clip shows the build-up and the goal well enough to explain it.
+how: the move from where it really began to the finish: who, where, what. One to three short sentences.
+scorer: his name if you can read it, or ''.
+better: if the player scored, what nearly spoiled it or would have made it safer, and '' if it was simply
+good. If they conceded, what they could have done at the moment it started to go wrong. Only what you can
+see in the clip.
+why: one short sentence.
+move: the move that goes with it, or "none".
+topic: the situation from the list that it shows, or "other".
+
+Situations:
+{topics}"""
+
+TALK_SYSTEM = """\
+You prepare a very short talk at {moment} for someone playing FIFA 19. Their coach, who is also a mate,
+will say it in his own words, so give him the substance: true, specific, and from this match only. Use
+the match notes, and point to real moments with names and minutes. If the notes are thin, say less.
+
+went_well: the best thing they did, with the moment that shows it.
+problem: the one thing that's costing them most, with the moments that show it. One thing, not a list.
+do_this: what to do about it {ahead}, concrete enough to try straight away.
+move: the move that goes with it, or "none".
+topic: the situation from the list that the problem is, or "other".
+compared: if there are notes from earlier matches, what's better now or still the same. Otherwise ''.
+
+Situations:
+{topics}"""
+
+
+def _text(description: str = "") -> dict:
+    return {"type": "string", "description": description} if description else {"type": "string"}
+
+
+TOPIC_ENUM = {"type": "string", "enum": list(TOPICS)}
+MOVE_ENUM = {"type": "string", "enum": ["none", *MOVES]}
+
+LOOK_SCHEMA = {
     "type": "object",
     "properties": {
-        "user_team": {"type": "string", "description": "The player's team, or 'unknown'."},
-        "score": {"type": "string", "description": "Score as shown on screen, or 'unknown'."},
-        "phase_now": {"type": "string", "enum": PHASES},
-        "summary": {
-            "type": "string",
-            "description": "What happened over these screenshots, concretely: where the ball went, who had it, what came of it.",
-        },
-        "confidence": {"type": "number", "description": "0 to 1: how sure you are about the summary."},
-        "key_play": {
-            "type": "object",
-            "properties": {
-                "what_happened": {"type": "string"},
-                "when": {"type": "string", "description": "Roughly when, e.g. 'about 20 seconds ago'."},
-                "better_option": {"type": "string", "description": "A specific better option or a good alternative, or ''."},
-                "why": {"type": "string"},
-                "move": {"type": "string", "description": "Name of the pass or move to use (e.g. 'threaded through pass'), or ''."},
-                "worth_mentioning": {"type": "boolean"},
-                "confidence": {"type": "number"},
-            },
-            "required": ["what_happened", "better_option", "worth_mentioning", "confidence"],
-        },
-        "pattern": {
-            "type": "object",
-            "properties": {
-                "type": {"type": "string", "enum": PATTERNS},
-                "description": {"type": "string"},
-                "confidence": {"type": "number"},
-            },
-            "required": ["type", "confidence"],
-        },
-        "highlight": {"type": "string", "description": "A genuinely great moment by the player worth praise, or ''."},
-        "events": {
-            "type": "array",
-            "items": {"type": "string"},
-            "description": "The specific things that happened in these frames, in order: who had it, where, what came of it. Use player names when you can read them.",
-        },
-        "momentum": {"type": "string", "description": "Who is on top right now and why, in a few words."},
-        "match_clock": {"type": "string", "description": "The match clock as shown, or ''."},
-        "opponent_pressing": {
+        "screen": {"type": "string", "enum": SCREENS, "description": "What's on screen at the end of the clip."},
+        "story": _text(),
+        "clock": _text("The match clock at the end of the clip, like 27:55, or ''."),
+        "score": _text("The score on the scoreboard, home team first, like 1-0, or ''."),
+        "player_side": {"type": "string", "enum": ["home", "away", "unknown"]},
+        "ball_mostly": {"type": "string", "enum": ["own_half", "midfield", "their_half", "unknown"]},
+        "on_top": {"type": "string", "enum": ["player", "opponent", "even", "unknown"]},
+        "pressing": {
             "type": "string",
             "enum": ["high", "medium", "low", "unknown"],
-            "description": "How hard and how high the opponent is pressing the player's team.",
+            "description": "How hard and how high the opponent presses the player's team.",
+        },
+        "plays": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "from": {"type": "number"},
+                    "to": {"type": "number"},
+                    "finished": {"type": "boolean"},
+                    "who": _text("The player's footballer it's about, or ''."),
+                    "what": _text(),
+                    "better": _text(),
+                    "good": {"type": "boolean"},
+                    "topic": TOPIC_ENUM,
+                    "matters": {"type": "integer"},
+                },
+                "required": ["from", "to", "finished", "what", "better", "good", "topic", "matters"],
+            },
         },
     },
-    "required": ["phase_now", "summary", "confidence", "key_play", "pattern", "highlight"],
+    "required": ["screen", "story", "clock", "score", "player_side", "ball_mostly", "on_top", "pressing", "plays"],
+}
+CHECK_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "verdict": {"type": "string", "enum": ["right", "fixed", "wrong", "cant_tell"]},
+        "what_happened": _text(),
+        "better": _text(),
+        "why": _text(),
+        "move": MOVE_ENUM,
+    },
+    "required": ["verdict", "what_happened", "better", "why", "move"],
+}
+GOAL_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "clear": {"type": "boolean"},
+        "how": _text(),
+        "scorer": _text(),
+        "better": _text(),
+        "why": _text(),
+        "move": MOVE_ENUM,
+        "topic": TOPIC_ENUM,
+    },
+    "required": ["clear", "how", "better", "why", "move", "topic"],
+}
+TALK_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "went_well": _text(),
+        "problem": _text(),
+        "do_this": _text(),
+        "move": MOVE_ENUM,
+        "topic": TOPIC_ENUM,
+        "compared": _text(),
+    },
+    "required": ["went_well", "problem", "do_this", "move", "topic", "compared"],
 }
 
-SYSTEM = """\
-You are a sharp football analyst watching a human play FIFA 19 on PC. You get screenshots from
-the last half minute in time order (each labelled with how many seconds ago it was taken), and
-notes from your earlier analyses. Work out what actually happened, like an analyst reviewing
-footage: follow the ball and the player's team from frame to frame, use the radar at the bottom
-of the screen for shape and space, and read the scoreboard.
 
-Be specific to this match, never generic. Name players when you can read their names (FIFA
-shows the name of the controlled player), say which side of the pitch, read the clock. events is
-your running log of what actually happened; keep adding to the story from your earlier notes.
+def _clean(value, limit: int = 400) -> str:
+    text = " ".join(str(value or "").split())
+    return "" if text.lower() in ("none", "n/a", "unknown", "null", "''", '""', "-") else text[:limit]
 
-Be honest about uncertainty. Screenshots are seconds apart, so a lot happens between them. Only
-describe what the frames support; if you can't tell, say so and give a low confidence. Replays,
-cutscenes and menus are not live play.
 
-key_play: the one moment in these frames most worth looking back on, if any. Set
-worth_mentioning to true only if you can see clearly what happened AND there was a genuinely
-better option or a good alternative (a pass that was on, space that was open, a defender who
-should have been tracked). Be specific about players' positions. If nothing like that is clear,
-set worth_mentioning to false.
-
-pattern: a problem that this stretch of play shows, if it's clear; otherwise "none".
-opponent_pressing: how hard and how high the opponent presses. It decides what advice fits:
-patient possession from the back suits a side that sits off, while against a strong press it's
-better to get the ball into midfield or wide early.
-highlight: something the player did really well, if anything.
-
-Write for the coach who will talk to the player: short, concrete, football language. Never
-advice that could apply to any match; every suggestion must point at a moment you saw. The
-know-how below is background for your judgement, not a checklist. JSON only.
-
-Practical know-how from experienced FIFA 19 players. Use an item for better_option or the
-pattern only when the situation in the frames really matches its "When"; never force one in:
-{playbook}
-"""
+def _one_of(value, allowed, default: str) -> str:
+    return value if isinstance(value, str) and value in allowed else default
 
 
 @dataclass
-class Analysis:
-    t: float
-    phase_now: str = "unknown"
-    summary: str = ""
-    confidence: float = 0.0
-    user_team: str = "unknown"
-    score: str = "unknown"
-    key_play: dict = field(default_factory=dict)
-    pattern: dict = field(default_factory=dict)
-    highlight: str = ""
-    opponent_pressing: str = "unknown"
-    events: list = field(default_factory=list)
-    momentum: str = ""
-    match_clock: str = ""
-    focus: str = ""
+class Look:
+    """What the quick model saw in one clip."""
 
-    @property
-    def pattern_type(self) -> str:
-        return str(self.pattern.get("type") or "none")
-
-    @property
-    def pattern_confidence(self) -> float:
-        return _num(self.pattern.get("confidence"))
-
-    def short(self) -> str:
-        return f"{self.summary} ({round(self.confidence * 100)}% sure)"
-
-    def as_briefing(self) -> dict:
-        return {
-            "seconds_ago": round(time.monotonic() - self.t),
-            "phase_now": self.phase_now,
-            "score": self.score,
-            "your_team": self.user_team,
-            "what_happened": self.summary,
-            "confidence": round(self.confidence, 2),
-            "key_play": self.key_play,
-            "pattern": self.pattern,
-            "highlight": self.highlight,
-            "opponent_pressing": self.opponent_pressing,
-            "events": self.events,
-            "momentum": self.momentum,
-            "match_clock": self.match_clock,
-        }
+    t0: float
+    t1: float
+    screen: str = "live_match"
+    story: str = ""
+    score: tuple | None = None
+    clock: int | None = None
+    player_side: str = "unknown"
+    ball_mostly: str = "unknown"
+    on_top: str = "unknown"
+    pressing: str = "unknown"
+    plays: list[Play] = field(default_factory=list)
+    open_t: float | None = None  # when a play began that's still going on at the end of the clip
 
 
-def _num(value, default: float = 0.0) -> float:
+def parse_look(data: dict, clip: Clip) -> Look:
+    look = Look(
+        clip.t0,
+        clip.t1,
+        screen=_one_of(data.get("screen"), SCREENS, "live_match"),
+        story=_clean(data.get("story")),
+        clock=parse_clock(data.get("clock")),
+        player_side=_one_of(data.get("player_side"), ("home", "away"), "unknown"),
+        ball_mostly=_one_of(data.get("ball_mostly"), ("own_half", "midfield", "their_half"), "unknown"),
+        on_top=_one_of(data.get("on_top"), ("player", "opponent", "even"), "unknown"),
+        pressing=_one_of(data.get("pressing"), ("high", "medium", "low"), "unknown"),
+    )
+    digits = str(data.get("score") or "").replace(" ", "").split("-")
+    if len(digits) == 2 and all(d.isdigit() and int(d) <= 30 for d in digits):
+        look.score = (int(digits[0]), int(digits[1]))
+    for raw in data.get("plays") or []:
+        play = _parse_play(raw, clip)
+        if play is None:
+            continue
+        # the end has to be visible: a play that runs into the last moment isn't over
+        if not raw.get("finished") or float(raw["to"]) > clip.length - 0.8:
+            if clip.t1 - play.t0 <= 25.0:
+                look.open_t = min(play.t0, look.open_t if look.open_t is not None else play.t0)
+        elif len(look.plays) < 4:
+            look.plays.append(play)
+    return look
+
+
+def _parse_play(raw, clip: Clip) -> Play | None:
+    """None for anything outside the clip, or empty."""
+    if not isinstance(raw, dict):
+        return None
     try:
-        return max(0.0, min(1.0, float(value)))
+        start, end = float(raw.get("from")), float(raw.get("to"))
     except (TypeError, ValueError):
-        return default
-
-
-def parse_analysis(text: str, t: float | None = None, focus: str = "") -> Analysis | None:
-    """Read the analyst's JSON, tolerating code fences or extra text around it."""
-    if not text:
         return None
-    raw = text.strip()
+    what = _clean(raw.get("what"))
+    if not what or not 0 <= start <= end or start > clip.length:
+        return None
     try:
-        data = json.loads(raw)
-    except ValueError:
-        m = re.search(r"\{.*\}", raw, re.DOTALL)
-        if not m:
-            return None
-        try:
-            data = json.loads(m.group(0))
-        except ValueError:
-            return None
-    if not isinstance(data, dict):
-        return None
-    phase = str(data.get("phase_now") or "unknown")
-    key_play = data.get("key_play") if isinstance(data.get("key_play"), dict) else {}
-    pattern = data.get("pattern") if isinstance(data.get("pattern"), dict) else {}
-    if str(pattern.get("type")) not in PATTERNS:
-        pattern = {"type": "none", "confidence": 0.0}
-    return Analysis(
-        t=time.monotonic() if t is None else t,
-        phase_now=phase if phase in PHASES else "unknown",
-        summary=str(data.get("summary") or "").strip(),
-        confidence=_num(data.get("confidence")),
-        user_team=str(data.get("user_team") or "unknown"),
-        score=str(data.get("score") or "unknown"),
-        key_play=key_play,
-        pattern=pattern,
-        highlight=str(data.get("highlight") or "").strip(),
-        opponent_pressing=str(data.get("opponent_pressing") or "unknown"),
-        events=[str(e).strip() for e in (data.get("events") or []) if str(e).strip()][:8]
-        if isinstance(data.get("events"), list)
-        else [],
-        momentum=str(data.get("momentum") or "").strip(),
-        match_clock=str(data.get("match_clock") or "").strip(),
-        focus=focus,
+        matters = max(0, min(3, int(raw.get("matters", 1))))
+    except (TypeError, ValueError):
+        matters = 1
+    return Play(
+        clip.when(start),
+        clip.when(end),
+        what,
+        topic=_one_of(raw.get("topic"), TOPICS, "other"),
+        who=_clean(raw.get("who"), 40),
+        better=_clean(raw.get("better")),
+        good=bool(raw.get("good")),
+        matters=matters,
     )
 
 
 class Analyst:
-    def __init__(self, cfg: Config, buffer: FrameBuffer, client_getter, notes_getter=lambda: ""):
+    MIN_NEW = 8.0  # seconds of new play before another look is worth it
+    OVERLAP = 3.0  # each look starts a little before the last one ended
+    LONGEST = 60.0
+    AROUND = 4.0  # seconds before and after a play for the second look
+
+    def __init__(self, cfg: Config, footage: Footage, buffer: FrameBuffer, brains: Brains, memory: MatchMemory,
+                 about=lambda: "", history=lambda: ""):
         self.cfg = cfg
+        self.footage = footage
         self.buffer = buffer
-        self._client = client_getter
-        self._notes = notes_getter
-        self.history: deque[Analysis] = deque(maxlen=8)
-        self.match_log: deque[str] = deque(maxlen=24)  # the story of the match so far
-        self.failures = 0
+        self.brains = brains
+        self.memory = memory
+        self._about = about  # what the player has told us about themselves
+        self._history = history  # earlier matches
+        self.looks = self.checks = self.confirmed = 0
 
-    @property
-    def latest(self) -> Analysis | None:
-        return self.history[-1] if self.history else None
-
-    def _contents(self, focus: str):
+    # -- helpers ----------------------------------------------------------------
+    def _context(self, extra: str = ""):
         from google.genai import types
 
-        now = time.monotonic()
-        frames = self.buffer.timeline_frames(self.cfg.analyst.span_seconds, self.cfg.analyst.frames)
-        if len(frames) < 3:
-            return None
-        parts = []
-        for t, frame in frames:
-            parts.append(types.Part(text=f"Screenshot from {round(now - t)} seconds ago:"))
-            parts.append(types.Part.from_bytes(data=encode_jpeg(frame, 768, 80), mime_type="image/jpeg"))
+        bits = ["What's known so far:\n" + self.memory.card(plays=False)]
+        about = self._about()
+        if about:
+            bits.append("About the player, in their own words:\n" + about)
+        if extra:
+            bits.append(extra)
+        return types.Part(text="\n\n".join(bits))
+
+    def _scoreboard(self, box=None) -> list:
+        from google.genai import types
+
         latest = self.buffer.latest()
-        if latest is not None:
-            parts.append(types.Part(text="The scoreboard right now, zoomed in:"))
-            parts.append(types.Part.from_bytes(data=encode_jpeg(latest.score_crop, 512, 85), mime_type="image/jpeg"))
-        context = []
-        if self.match_log:
-            context.append("The match so far (your log, oldest first):")
-            context.extend(f"- {line}" for line in list(self.match_log)[-12:])
-        if self.history:
-            last = self.history[-1]
-            context.append(
-                f"Your last read ({round(now - last.t)}s ago): {last.short()} Team: {last.user_team}. "
-                f"Score: {last.score}. Momentum: {last.momentum or 'unclear'}."
-            )
-        notes = self._notes()
-        if notes:
-            context.append("What the player has told the coach about themselves:\n" + notes)
-        if focus == "goal":
-            context.append("The scoreboard just changed: focus on how the goal came about.")
-        if context:
-            parts.append(types.Part(text="\n".join(context)))
-        return [types.Content(role="user", parts=parts)]
+        if latest is None:
+            return []
+        crop = latest.scoreboard(box)
+        return [
+            types.Part(text="The scoreboard at the end of the clip:"),
+            types.Part.from_bytes(data=encode_jpeg(crop, max(256, max(crop.shape[:2])), 88), mime_type="image/jpeg"),
+        ]
 
-    async def analyze(self, focus: str = "") -> Analysis | None:
-        from google.genai import types
-
-        contents = self._contents(focus)
-        if contents is None:
-            return None
-        system = SYSTEM.format(playbook=playbook_text(self.cfg.ai.controller))
-        config = types.GenerateContentConfig(
-            system_instruction=system,
-            response_mime_type="application/json",
-            response_json_schema=SCHEMA,
-        )
-        try:
-            response = await self._client().aio.models.generate_content(
-                model=self.cfg.analyst.model, contents=contents, config=config
-            )
-        except Exception as exc:
-            self.failures += 1
-            log.warning("analyst call failed (%d in a row): %r", self.failures, exc)
-            if self.failures == 1 and "schema" in str(exc).lower():
-                # fall back to asking for JSON in words, in case the schema isn't accepted
-                config = types.GenerateContentConfig(
-                    system_instruction=system + "\nReply with one JSON object with the keys: "
-                    + ", ".join(SCHEMA["properties"]),
-                    response_mime_type="application/json",
+    async def _ask_about_clip(self, what: str, clip: Clip, tail: list, system: str, schema: dict, **options):
+        """Send the clip as video, or as pictures if video isn't possible."""
+        for _ in range(2):
+            video = self.brains.video_ok
+            if video:
+                await asyncio.to_thread(render, clip)
+                video = clip.video is not None
+            try:
+                return await self.brains.ask(
+                    what, clip.parts(use_video=video) + tail, system, schema, has_video=video, **options
                 )
-                try:
-                    response = await self._client().aio.models.generate_content(
-                        model=self.cfg.analyst.model, contents=contents, config=config
-                    )
-                except Exception:
-                    return None
-            else:
-                return None
-        self.failures = 0
-        analysis = parse_analysis(getattr(response, "text", "") or "", focus=focus)
-        if analysis is not None:
-            self.history.append(analysis)
-            stamp = analysis.match_clock or time.strftime("%H:%M")
-            for event in analysis.events:
-                if not self.match_log or event.lower() != self.match_log[-1].split("] ", 1)[-1].lower():
-                    self.match_log.append(f"[{stamp}] {event}")
-            log.info("analyst: %s | key play: %s | pattern: %s", analysis.short(), analysis.key_play, analysis.pattern)
-        return analysis
-
-
-@dataclass
-class Insight:
-    kind: str  # "pattern", "key_play", "highlight", "goal_review"
-    text: str  # the briefing for the voice model
-    created: float
-    analysis: Analysis
-
-
-class CoachBrain:
-    """Decides which analyses are worth saying out loud, and when.
-
-    Nothing is said unless the analyst is confident. Things worth saying wait
-    for a calm moment (a replay, a set piece, a pause) so they come across as
-    a look back, not a distraction, and go stale if no moment comes."""
-
-    MIN_CONFIDENCE = 0.7
-    MAX_WAIT = 40.0  # say it anyway after this long if no calm moment comes
-    STALE_AFTER = 100.0
-    SAME_PATTERN_GAP = 300.0  # don't repeat the same kind of tip within 5 minutes
-
-    def __init__(self, tip_every: float = 120.0, style: str = "hype"):
-        self.tip_every = tip_every
-        self.style = style
-        self.recent: deque[Analysis] = deque(maxlen=4)
-        self.pending: Insight | None = None
-        self.last_spoken = -1e9
-        self.last_pattern_said: dict[str, float] = {}
-
-    @property
-    def enabled(self) -> bool:
-        return self.tip_every > 0
-
-    def consider(self, a: Analysis, now: float) -> Insight | None:
-        """Look at a new analysis; maybe queue something to say. Returns the queued insight."""
-        self.recent.append(a)
-        if not self.enabled or a.confidence < 0.5 or a.phase_now in ("menu_or_paused",):
-            return self.pending
-        candidate = None
-
-        if a.focus == "goal":
-            kp = a.key_play
-            if kp.get("what_happened") and _num(kp.get("confidence")) >= self.MIN_CONFIDENCE:
-                candidate = Insight("goal_review", self._key_play_text(kp, goal=True), now, a)
-
-        ptype = a.pattern_type
-        if candidate is None and ptype != "none" and a.pattern_confidence >= self.MIN_CONFIDENCE:
-            repeats = sum(
-                1 for r in self.recent if r.pattern_type == ptype and r.pattern_confidence >= self.MIN_CONFIDENCE
-            )
-            if repeats >= 2 and now - self.last_pattern_said.get(ptype, -1e9) >= self.SAME_PATTERN_GAP:
-                candidate = Insight(
-                    "pattern",
-                    f"Over the last couple of minutes: {a.pattern.get('description') or ptype.replace('_', ' ')}."
-                    + (f" Most recently: {a.key_play.get('what_happened')}" if a.key_play.get("what_happened") else "")
-                    + (f" A better option: {a.key_play.get('better_option')}." if a.key_play.get("better_option") else ""),
-                    now,
-                    a,
-                )
-
-        kp = a.key_play
-        if (
-            candidate is None
-            and kp.get("worth_mentioning")
-            and kp.get("better_option")
-            and _num(kp.get("confidence")) >= 0.75
-        ):
-            candidate = Insight("key_play", self._key_play_text(kp), now, a)
-
-        if candidate is None and a.highlight and a.confidence >= self.MIN_CONFIDENCE and self.style == "hype":
-            candidate = Insight("highlight", f"Something the player did well: {a.highlight}", now, a)
-
-        if candidate is not None and (self.pending is None or self._rank(candidate) >= self._rank(self.pending)):
-            self.pending = candidate
-        return self.pending
-
-    @staticmethod
-    def _rank(insight: Insight) -> int:
-        return {"goal_review": 3, "pattern": 2, "key_play": 1, "highlight": 0}.get(insight.kind, 0)
-
-    @staticmethod
-    def _key_play_text(kp: dict, goal: bool = False) -> str:
-        bits = [("How the goal came about" if goal else "A play worth looking back on")
-                + (f" ({kp.get('when')})" if kp.get("when") else "") + f": {kp.get('what_happened')}"]
-        if kp.get("better_option"):
-            bits.append(f"Better option: {kp.get('better_option')}" + (f", because {kp.get('why')}" if kp.get("why") else ""))
-        if kp.get("move"):
-            bits.append(f"The move: {kp.get('move')}")
-        return ". ".join(b.rstrip(".") for b in bits) + "."
-
-    def ready(self, now: float, calm: bool, busy: bool) -> Insight | None:
-        """The insight to say now, if it's time. Call often."""
-        p = self.pending
-        if p is None:
-            return None
-        if now - p.created > self.STALE_AFTER:
-            self.pending = None
-            return None
-        if busy:
-            return None
-        gap = 20.0 if p.kind == "goal_review" else self.tip_every
-        if now - self.last_spoken < gap:
-            return None
-        if calm or now - p.created >= self.MAX_WAIT:
-            self.pending = None
-            return p
+            except NoVideo:
+                continue
         return None
 
-    def spoken(self, insight: Insight, now: float) -> None:
-        self.last_spoken = now
-        if insight.kind == "pattern":
-            self.last_pattern_said[insight.analysis.pattern_type] = now
+    # -- watching the match ---------------------------------------------------------
+    def new_play(self, now: float) -> float:
+        """Seconds of live play since the last look."""
+        since = self.memory.last_look_t
+        return self.footage.live_seconds(now - self.LONGEST if since is None else since, now)
+
+    async def look(self) -> Look | None:
+        """Study everything since the last look. None if there's nothing new or nobody could look."""
+        now = time.monotonic()
+        since = self.memory.last_look_t
+        start = now - self.LONGEST if since is None else max(since - self.OVERLAP, now - self.LONGEST)
+        if self.new_play(now) < self.MIN_NEW:
+            return None
+        clip = self.footage.cut(start, now, stills=4, live_only=True)
+        if clip is None:
+            return None
+        self.looks += 1
+        answer = await self._ask_about_clip(
+            "watching play",
+            clip,
+            self._scoreboard() + [self._context()],
+            LOOK_SYSTEM.format(screen_notes=SCREEN_NOTES, topics=topic_guide()),
+            LOOK_SCHEMA,
+            tier="quick",
+            timeout=25.0,
+            thinking="low",
+            fallback=False,
+        )
+        if answer is None:
+            return None  # last_look_t stays, so the next look covers this stretch too
+        look = parse_look(answer.data, clip)
+        self._remember(look)
+        return look
+
+    def _remember(self, look: Look) -> None:
+        memory, keeper = self.memory, self.memory.keeper
+        # a play that isn't over yet is watched from its start next time
+        memory.last_look_t = look.t1 if look.open_t is None else min(look.t1, look.open_t + self.OVERLAP)
+        keeper.note_clock(look.clock, look.t1)
+        keeper.vote_side(look.player_side)
+        memory.follow_clock()
+        memory.add_story(look.t0, look.t1, look.story)
+        if look.ball_mostly != "unknown":
+            memory.note_area(look.t1, look.ball_mostly, look.on_top)
+        if look.pressing != "unknown":
+            memory.pressing = look.pressing
+        kept = []
+        for play in look.plays:
+            if memory.add_play(play):
+                # hold on to its footage now; it may be gone by the time it's checked
+                play.shots = self.footage.between(play.t0 - self.AROUND, play.t1 + self.AROUND)
+                kept.append(play)
+        look.plays = kept
+        memory.drop_old_footage()
+        log.info("saw: %s", look.story)
+        for p in kept:
+            log.info(
+                "noted (%s, matters %d%s): %s%s", p.topic, p.matters, ", good" if p.good else "", p.what,
+                f" | better: {p.better}" if p.better else "",
+            )
+
+    # -- the second look ------------------------------------------------------------------
+    async def check(self, play: Play, tier: str = "smart") -> bool | None:
+        """Watch one play again, closely. True: confirmed (and corrected if needed).
+        False: it didn't hold up. None: nobody could check, so it can't be used."""
+        from google.genai import types
+
+        shots = play.shots or self.footage.between(play.t0 - self.AROUND, play.t1 + self.AROUND)
+        shots = shots[-int(20 * FPS):]
+        if len(shots) < 2 * FPS:
+            return None
+        clip = Clip(shots)
+        self.checks += 1
+        note = f"The note, about seconds {clip.second_of(play.t0):.0f} to {clip.second_of(play.t1):.0f}:\n{play.what}"
+        if play.better:
+            note += f"\nBetter option, according to the note: {play.better}"
+        note += "\nThe note says the player did this well." if play.good else ""
+        tip = tip_for(play.topic, self.cfg.ai.controller)
+        if tip and not play.good:
+            note += f"\n\nKnow-how for this kind of situation, if it fits what you see: {tip}"
+        answer = await self._ask_about_clip(
+            "double-checking a play",
+            clip,
+            [types.Part(text=self.memory.headline()), types.Part(text=note)],
+            CHECK_SYSTEM.format(screen_notes=SCREEN_NOTES),
+            CHECK_SCHEMA,
+            tier=tier,
+            timeout=30.0,
+            thinking="medium",
+            detail=True,
+            fallback=tier == "smart",
+        )
+        if answer is None:
+            return None
+        verdict = answer.data.get("verdict")
+        what = _clean(answer.data.get("what_happened"))
+        better = _clean(answer.data.get("better"))
+        ok = verdict in ("right", "fixed") and bool(what) and (play.good or bool(better))
+        log.info("checked: %s%s", verdict, f" -> {what}" + (f" | better: {better}" if better else "") if ok else "")
+        play.shots = []
+        if not ok:
+            play.matters = 0
+            self.memory.forget(play)
+            return False
+        self.confirmed += 1
+        play.checked = True
+        play.what, play.better = what, "" if play.good else better
+        play.why = _clean(answer.data.get("why"))
+        play.move = _one_of(answer.data.get("move"), MOVES, "none")
+        return True
+
+    # -- goals ------------------------------------------------------------------------------
+    async def goal(self, goal: Goal) -> Play | None:
+        """How a goal came about. None if the footage doesn't make it clear."""
+        from google.genai import types
+
+        before, after = (60.0, 0.0) if goal.missed else (24.0, 4.0)
+        clip = self.footage.cut(goal.t - before, goal.t + after, stills=3)
+        if clip is None:
+            return None
+        whose = {True: "The player scored it.", False: "The player conceded it."}.get(
+            goal.by_player, "It's not certain which team is the player's."
+        )
+        answer = await self._ask_about_clip(
+            "studying the goal",
+            clip,
+            [self._context(), types.Part(text=f"The goal: it's {goal.score} now. {whose}")],
+            GOAL_SYSTEM.format(screen_notes=SCREEN_NOTES, topics=topic_guide()),
+            GOAL_SCHEMA,
+            tier="smart",
+            timeout=30.0,
+            thinking="medium",
+            detail=True,
+        )
+        if answer is None:
+            return None
+        how = _clean(answer.data.get("how"))
+        if not answer.data.get("clear") or not how:
+            log.info("the footage doesn't show the goal clearly")
+            return None
+        goal.how = how
+        better = _clean(answer.data.get("better"))
+        log.info("goal: %s%s", how, f" | better: {better}" if better else "")
+        return Play(
+            clip.t0,
+            goal.t,
+            how,
+            topic=_one_of(answer.data.get("topic"), TOPICS, "other"),
+            who=_clean(answer.data.get("scorer"), 40),
+            better=better,
+            good=goal.by_player is True,
+            matters=3,
+            minute=goal.minute,
+            checked=True,
+            why=_clean(answer.data.get("why")),
+            move=_one_of(answer.data.get("move"), MOVES, "none"),
+        )
+
+    # -- half-time and full-time ---------------------------------------------------------------
+    async def talk(self, stage: str) -> dict | None:
+        """went_well, problem, do_this, move, topic and compared; empty strings where there's nothing to say."""
+        from google.genai import types
+
+        if len(self.memory.story) < 2:
+            return None
+        half = stage == "half_time"
+        notes = ["The match so far:" if half else "The match:", self.memory.card()]
+        checked = [p for p in self.memory.plays if p.checked]
+        if checked:
+            notes.append("Plays that were checked closely, so lean on these (the rest are quick notes, and details can be off):")
+            for p in checked[-8:]:
+                minute = f"{p.minute}' " if p.minute else ""
+                notes.append(
+                    f"- {minute}{'(done well) ' if p.good else ''}{p.what}" + (f" Better: {p.better}" if p.better else "")
+                )
+        about = self._about()
+        if about:
+            notes.append("About the player, in their own words:\n" + about)
+        history = self._history()
+        if history:
+            notes.append("Earlier matches:\n" + history)
+        answer = await self.brains.ask(
+            "preparing the " + ("half-time" if half else "full-time") + " talk",
+            [types.Part(text="\n".join(notes))],
+            TALK_SYSTEM.format(
+                moment="half-time" if half else "full-time",
+                ahead="in the second half" if half else "in the next match",
+                topics=topic_guide(),
+            ),
+            TALK_SCHEMA,
+            tier="smart",
+            timeout=30.0,
+            thinking="medium",
+        )
+        if answer is None:
+            return None
+        out = {k: _clean(answer.data.get(k)) for k in ("went_well", "problem", "do_this", "compared")}
+        out["move"] = _one_of(answer.data.get("move"), MOVES, "none")
+        out["topic"] = _one_of(answer.data.get("topic"), TOPICS, "other")
+        if not (out["went_well"] or out["problem"]):
+            return None
+        if out["problem"]:
+            self.memory.focus = out["do_this"] or label(out["topic"])
+            self.memory.focus_topic = out["topic"]
+        return out
